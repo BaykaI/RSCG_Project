@@ -266,8 +266,29 @@ class MainWindow(tk.Frame):
         self.columnconfigure(1, weight=1)
         self.rowconfigure(0, weight=1)
 
-        left = ttk.Frame(self, padding=10)
-        left.grid(row=0, column=0, sticky="nsw")
+        sidebar = ttk.Frame(self)
+        sidebar.grid(row=0, column=0, sticky="nsw")
+        sidebar.rowconfigure(0, weight=1)
+        sidebar.columnconfigure(0, weight=1)
+        sidebar_canvas = tk.Canvas(sidebar, highlightthickness=0, width=400)
+        sidebar_canvas.grid(row=0, column=0, sticky="nsew")
+        sidebar_scrollbar = ttk.Scrollbar(sidebar, orient="vertical", command=sidebar_canvas.yview)
+        sidebar_scrollbar.grid(row=0, column=1, sticky="ns")
+        sidebar_canvas.configure(yscrollcommand=sidebar_scrollbar.set)
+
+        left = ttk.Frame(sidebar_canvas, padding=10)
+        sidebar_window = sidebar_canvas.create_window((0, 0), window=left, anchor="nw")
+
+        def update_sidebar(_event=None):
+            sidebar_canvas.configure(
+                scrollregion=sidebar_canvas.bbox("all"), width=left.winfo_reqwidth()
+            )
+
+        left.bind("<Configure>", update_sidebar)
+        sidebar_canvas.bind(
+            "<Configure>",
+            lambda event: sidebar_canvas.itemconfigure(sidebar_window, width=event.width),
+        )
         left.columnconfigure(1, weight=1)
 
         right = ttk.Frame(self, padding=10)
@@ -726,6 +747,25 @@ class MainWindow(tk.Frame):
         self.profile_canvas.get_tk_widget().grid(row=0, column=0, sticky="nsew")
 
         self._sync_method_controls()
+
+        def scroll_sidebar(event):
+            if sidebar_canvas.yview() != (0.0, 1.0):
+                if event.num in (4, 5):
+                    units = -1 if event.num == 4 else 1
+                else:
+                    units = -int(event.delta / 120) if abs(event.delta) >= 120 else (-1 if event.delta > 0 else 1)
+                sidebar_canvas.yview_scroll(units, "units")
+            return "break"
+
+        def bind_sidebar_scroll(widget):
+            # Keep the native scrolling/selection behavior of nested controls.
+            if not isinstance(widget, (tk.Text, tk.Listbox, ttk.Combobox)):
+                for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                    widget.bind(sequence, scroll_sidebar, add="+")
+            for child in widget.winfo_children():
+                bind_sidebar_scroll(child)
+
+        bind_sidebar_scroll(sidebar)
 
     def _f(self, key):
         return float(self.vars[key].get().replace(",", ".").strip())
