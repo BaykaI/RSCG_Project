@@ -2,18 +2,21 @@ from __future__ import annotations
 
 import base64
 import io
-import tkinter as tk
 import time
+import tkinter as tk
 from tkinter import ttk, messagebox
 import numpy as np
 import matplotlib
 matplotlib.use("TkAgg")
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
-from matplotlib.collections import LineCollection
-from matplotlib.patches import Arc, RegularPolygon
+from matplotlib.text import Text
+from matplotlib.ticker import NullFormatter
+from .fonts import configure_fonts, FontScale, configure_plot_ticks, GostLogFormatter
+from .trajectory_plot import draw_trajectory, scale_drawing
+from .table_help import TableHelp
 
-from core.math2d import vec, normalize, norm, from_deg, signed_angle_deg
+from core.math2d import vec, norm, from_deg
 from core.simulator import (
     PROPORTIONAL_METHOD,
     DIRECT_LEAD_METHOD,
@@ -247,26 +250,42 @@ METHOD_INFO = {
 
 class MainWindow(tk.Frame):
     def __init__(self, master):
+        self.font_family = configure_fonts(master)
         super().__init__(master)
         self.vars = {}
         self.result = None
+        self._session = None
+        self._run_parameters = {}
         self.sampled_missile = None
         self.sampled_target = None
         self.sampled_times = None
         self.sampled_state_idx = None
         self.efficiency = None
         self.current_step = 0
+        self._finishing = False
+        self._finish_after = None
+        self._font_delta = 0
+        self._plot_zoom = 1.0
         self._pan_start = None
-        self._last_pan_draw = 0.0
         self.history = []
+        self._sections = {}
+        self._sidebar_visible = True
         self._formula_cache: dict = {}
         self._build_ui()
+        self._font_scale = FontScale(master, self.font_family)
+        master.bind("<Control-equal>", lambda event: self._change_font_size(1))
+        master.bind("<Control-plus>", lambda event: self._change_font_size(1))
+        master.bind("<Control-minus>", lambda event: self._change_font_size(-1))
+        master.bind("<Control-0>", lambda event: self._change_font_size(reset=True))
+        draw_trajectory(self)
+        self._update_nav_buttons()
+        self.canvas.draw_idle()
 
     def _build_ui(self):
         self.columnconfigure(1, weight=1)
         self.rowconfigure(0, weight=1)
 
-        sidebar = ttk.Frame(self)
+        sidebar = self.sidebar = ttk.Frame(self)
         sidebar.grid(row=0, column=0, sticky="nsw")
         sidebar.rowconfigure(0, weight=1)
         sidebar.columnconfigure(0, weight=1)
@@ -293,8 +312,18 @@ class MainWindow(tk.Frame):
 
         right = ttk.Frame(self, padding=10)
         right.grid(row=0, column=1, sticky="nsew")
-        right.rowconfigure(0, weight=1)
+        right.rowconfigure(1, weight=1)
         right.columnconfigure(0, weight=1)
+        self.plot_toolbar = ttk.Frame(right)
+        self.plot_toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        self.plot_toolbar.columnconfigure(1, weight=1)
+        self.sidebar_toggle = ttk.Button(self.plot_toolbar, text="Скрыть настройки", command=self.toggle_sidebar)
+        self.sidebar_toggle.grid(row=0, column=0, sticky="w", pady=(0, 5))
+        self.autoscale_var = tk.BooleanVar(value=False)
+        self.autoscale_check = ttk.Checkbutton(self.plot_toolbar, text="Автомасштаб", variable=self.autoscale_var,
+                                              command=self._redraw_if_ready)
+        self.autoscale_check.grid(row=0, column=1, sticky="w", padx=12, pady=(0, 5))
+        self._bind_help(self.autoscale_check, "При каждом шаге показывать последние три точки ОУ и текущую точку ОС крупным планом.")
 
         row = 0
 
@@ -315,10 +344,10 @@ class MainWindow(tk.Frame):
                 self._bind_help(lbl, help_text)
                 self._bind_help(ent, help_text)
 
-        ttk.Label(left, text="Методы наведения", font=("TkDefaultFont", 11, "bold")).grid(row=row, column=0, columnspan=2, sticky="w")
+        ttk.Label(left, text="Методы наведения", font=(self.font_family, 11, "bold")).grid(row=row, column=0, columnspan=2, sticky="w")
         row += 1
 
-        ttk.Label(left, text="Подсказка: ПКМ по любому элементу — описание", foreground="#666", font=("TkDefaultFont", 8, "italic")).grid(row=row, column=0, columnspan=2, sticky="w", pady=(0, 4))
+        ttk.Label(left, text="Подсказка: ПКМ по любому элементу — описание", foreground="#666", font=(self.font_family, 8, "italic")).grid(row=row, column=0, columnspan=2, sticky="w", pady=(0, 4))
         row += 1
 
         method_label = ttk.Label(left, text="Метод")
@@ -365,7 +394,7 @@ class MainWindow(tk.Frame):
             relief="flat",
             padx=8,
             pady=8,
-            font=("TkDefaultFont", 9),
+            font=(self.font_family, 9),
             bg="#fffbf2",
             fg="#222",
             cursor="arrow",
@@ -376,9 +405,9 @@ class MainWindow(tk.Frame):
         desc_scroll = ttk.Scrollbar(desc_frame, orient="vertical", command=self.method_description_text.yview)
         desc_scroll.grid(row=0, column=1, sticky="ns", padx=(0, 1), pady=1)
         self.method_description_text.configure(yscrollcommand=desc_scroll.set)
-        self.method_description_text.tag_configure("title", font=("TkDefaultFont", 10, "bold"), foreground="#1a4a8a", spacing3=4)
-        self.method_description_text.tag_configure("subhead", font=("TkDefaultFont", 9, "bold"), foreground="#444", spacing1=4, spacing3=2)
-        self.method_description_text.tag_configure("caption", foreground="#555", font=("TkDefaultFont", 8, "italic"), lmargin1=12, lmargin2=12)
+        self.method_description_text.tag_configure("title", font=(self.font_family, 10, "bold"), foreground="#1a4a8a", spacing3=4)
+        self.method_description_text.tag_configure("subhead", font=(self.font_family, 9, "bold"), foreground="#444", spacing1=4, spacing3=2)
+        self.method_description_text.tag_configure("caption", foreground="#555", font=(self.font_family, 8, "italic"), lmargin1=12, lmargin2=12)
         self.method_description_text.tag_configure("body", foreground="#222", lmargin1=0, lmargin2=0)
         self.method_description_text.tag_configure("bullet", foreground="#222", lmargin1=12, lmargin2=24)
         self.method_description_text.configure(state="disabled")
@@ -388,20 +417,20 @@ class MainWindow(tk.Frame):
         ttk.Separator(left, orient="horizontal").grid(row=row, column=0, columnspan=2, sticky="ew", pady=6)
         row += 1
 
-        mu_container, mu_body, mu_header = self._make_collapsible(left, "ОУ — объект управления (ракета)")
+        mu_container, mu_body, mu_header = self._make_collapsible(left, "ОУ — объект управления (ракета)", expanded=True)
         mu_container.grid(row=row, column=0, columnspan=2, sticky="ew")
         self._bind_help(mu_header, "Блок начальных параметров ракеты (объекта управления). ЛКМ по заголовку — свернуть/развернуть.")
         row += 1
-        entry("mx", "x ОУ, м", "12000",
+        entry("mx", "x ОУ, м", "1000",
               "Начальная координата X ракеты (объекта управления) в метрах. Задаёт стартовую точку дискретной траектории ОУ.",
               parent=mu_body)
-        entry("mz", "z ОУ, м", "-8000",
-              "Начальная координата Z ракеты (ОУ) в метрах. Задаёт стартовую точку траектории.",
+        entry("mz", "y ОУ, м", "0",
+              "Начальная координата Y объекта управления в метрах.",
               parent=mu_body)
         entry("mspeed", "V ОУ, м/с", "450",
               "Модуль воздушной скорости ракеты V_р, м/с. Из него формируется вектор курса: V_возд = V_р · e_курс. Путевая скорость: V_пут = V_возд + W.",
               parent=mu_body)
-        entry("mcourse", "курс ОУ, град", "120",
+        entry("mcourse", "курс ОУ, град", "45",
               "Начальный курс ракеты — угол вектора V_возд от оси OX, град. Используется на первом шаге; далее курс пересчитывается законом наведения.",
               parent=mu_body)
         entry("man", "a_n max, м/с²", "80",
@@ -411,20 +440,20 @@ class MainWindow(tk.Frame):
         ttk.Separator(left, orient="horizontal").grid(row=row, column=0, columnspan=2, sticky="ew", pady=6)
         row += 1
 
-        os_container, os_body, os_header = self._make_collapsible(left, "ОС — объект сопровождения (цель)")
+        os_container, os_body, os_header = self._make_collapsible(left, "ОС — объект сопровождения (цель)", expanded=True)
         os_container.grid(row=row, column=0, columnspan=2, sticky="ew")
         self._bind_help(os_header, "Блок начальных параметров цели (объекта сопровождения). ЛКМ по заголовку — свернуть/развернуть.")
         row += 1
-        entry("tx", "x ОС, м", "0",
+        entry("tx", "x ОС, м", "2000",
               "Начальная координата X цели (объекта сопровождения), м.",
               parent=os_body)
-        entry("tz", "z ОС, м", "0",
-              "Начальная координата Z цели (ОС), м.",
+        entry("tz", "y ОС, м", "3000",
+              "Начальная координата Y объекта сопровождения, м.",
               parent=os_body)
         entry("tspeed", "V ОС, м/с", "120",
               "Модуль воздушной скорости цели V_ц, м/с.",
               parent=os_body)
-        entry("tcourse", "курс ОС, град", "0",
+        entry("tcourse", "курс ОС, град", "25",
               "Курс цели (угол вектора скорости от оси OX), град. Цель движется равномерно прямолинейно (в текущей модели — без манёвров).",
               parent=os_body)
 
@@ -439,10 +468,10 @@ class MainWindow(tk.Frame):
         entry("windx", "ветер x, м/с", "0",
               "Компонента вектора ветра W по X, м/с. Прибавляется к воздушной скорости: V_пут = V_возд + W. Именно ветер делает поведение метода погони отличным от прямого метода.",
               parent=params_body)
-        entry("windz", "ветер z, м/с", "0",
-              "Компонента вектора ветра W по Z, м/с.",
+        entry("windz", "ветер y, м/с", "0",
+              "Компонента вектора ветра W по Y, м/с.",
               parent=params_body)
-        entry("dt", "dt моделирования, с", "5",
+        entry("dt", "dt моделирования, с", "1",
               "Шаг дискретного моделирования, с. Уменьшение dt повышает точность интегрирования кинематики и плотность точек траектории, но увеличивает время счёта.",
               parent=params_body)
         entry("tmax", "t_max, с", "120",
@@ -557,30 +586,34 @@ class MainWindow(tk.Frame):
         ttk.Separator(left, orient="horizontal").grid(row=row, column=0, columnspan=2, sticky="ew", pady=6)
         row += 1
 
-        ttk.Label(left, text="Память траекторий").grid(row=row, column=0, columnspan=2, sticky="w")
+        trajectory_row = row
+        trajectory_container, trajectory_body, _ = self._make_collapsible(left, "Траектории")
+        trajectory_container.grid(row=row, column=0, columnspan=2, sticky="ew")
+        row = 0
+        ttk.Label(trajectory_body, text="Память траекторий").grid(row=row, column=0, columnspan=2, sticky="w")
         row += 1
 
-        self.save_history_var = tk.BooleanVar(value=True)
-        save_history_cb = ttk.Checkbutton(left, text="Сохранять предыдущую траекторию", variable=self.save_history_var)
+        self.save_history_var = tk.BooleanVar(value=False)
+        save_history_cb = ttk.Checkbutton(trajectory_body, text="Сохранять предыдущую траекторию", variable=self.save_history_var)
         save_history_cb.grid(row=row, column=0, columnspan=2, sticky="w")
         self._bind_help(save_history_cb, "При включении после каждого «Построить» текущая траектория добавляется в список сохранённых для сравнения с новыми расчётами.")
         row += 1
 
-        self.show_history_var = tk.BooleanVar(value=True)
-        show_history_cb = ttk.Checkbutton(left, text="Показывать сохраненные траектории", variable=self.show_history_var, command=self._redraw_if_ready)
+        self.show_history_var = tk.BooleanVar(value=False)
+        show_history_cb = ttk.Checkbutton(trajectory_body, text="Показывать сохраненные траектории", variable=self.show_history_var, command=self._redraw_if_ready)
         show_history_cb.grid(row=row, column=0, columnspan=2, sticky="w")
         self._bind_help(show_history_cb, "Показывать сохранённые ранее траектории на графике поверх текущей. Не влияет на сам список — только на отрисовку.")
         row += 1
 
-        ttk.Label(left, text="Сохраненные траектории").grid(row=row, column=0, columnspan=2, sticky="w")
+        ttk.Label(trajectory_body, text="Сохраненные траектории").grid(row=row, column=0, columnspan=2, sticky="w")
         row += 1
-        self.history_listbox = tk.Listbox(left, selectmode=tk.EXTENDED, height=6, exportselection=False)
+        self.history_listbox = tk.Listbox(trajectory_body, selectmode=tk.EXTENDED, height=6, exportselection=False)
         self.history_listbox.grid(row=row, column=0, columnspan=2, sticky="ew", pady=2)
         self.history_listbox.bind("<<ListboxSelect>>", lambda event: self._redraw_if_ready())
         self._bind_help(self.history_listbox, "Список сохранённых траекторий. Выбор подмножества фильтрует, какие из них рисовать (если ни одна не выбрана — рисуются все).")
         row += 1
 
-        history_btns = ttk.Frame(left)
+        history_btns = self.history_buttons = ttk.Frame(trajectory_body)
         history_btns.grid(row=row, column=0, columnspan=2, sticky="ew", pady=(2, 4))
         history_btns.columnconfigure(0, weight=1)
         history_btns.columnconfigure(1, weight=1)
@@ -592,47 +625,57 @@ class MainWindow(tk.Frame):
         self._bind_help(btn_del_all, "Удалить все сохранённые траектории.")
         row += 1
 
-        history_color_label = ttk.Label(left, text="Цвет сохраненной")
+        history_color_label = ttk.Label(trajectory_body, text="Цвет сохраненной")
         history_color_label.grid(row=row, column=0, sticky="w", pady=2)
         self.history_color_var = tk.StringVar(value="серый")
-        history_color_combo = ttk.Combobox(left, textvariable=self.history_color_var, values=list(COLOR_MAP.keys()), state="readonly")
+        history_color_combo = ttk.Combobox(trajectory_body, textvariable=self.history_color_var, values=list(COLOR_MAP.keys()), state="readonly")
         history_color_combo.grid(row=row, column=1, sticky="ew", pady=2)
         color_help = "Цвет, которым будет нарисована следующая сохраняемая траектория (для отличия от текущей чёрно-красной)."
         self._bind_help(history_color_label, color_help)
         self._bind_help(history_color_combo, color_help)
         row += 1
 
-        history_style_label = ttk.Label(left, text="Тип линии")
+        history_style_label = ttk.Label(trajectory_body, text="Тип линии")
         history_style_label.grid(row=row, column=0, sticky="w", pady=2)
         self.history_style_var = tk.StringVar(value="штриховая")
-        history_style_combo = ttk.Combobox(left, textvariable=self.history_style_var, values=list(STYLE_MAP.keys()), state="readonly")
+        history_style_combo = ttk.Combobox(trajectory_body, textvariable=self.history_style_var, values=list(STYLE_MAP.keys()), state="readonly")
         history_style_combo.grid(row=row, column=1, sticky="ew", pady=2)
         style_help = "Тип линии (сплошная, штриховая, штрихпунктирная, пунктирная) для следующей сохраняемой траектории."
         self._bind_help(history_style_label, style_help)
         self._bind_help(history_style_combo, style_help)
         row += 1
 
-        ttk.Separator(left, orient="horizontal").grid(row=row, column=0, columnspan=2, sticky="ew", pady=6)
+        ttk.Separator(trajectory_body, orient="horizontal").grid(row=row, column=0, columnspan=2, sticky="ew", pady=6)
         row += 1
-        ttk.Label(left, text="Отображение на шаге").grid(row=row, column=0, columnspan=2, sticky="w")
-        row += 1
-        self.show_xg_var = tk.BooleanVar(value=True)
-        cb_xg = ttk.Checkbutton(left, text="Показывать Xg", variable=self.show_xg_var, command=self._redraw_if_ready)
+        self.display_separator = ttk.Separator(left, orient="horizontal")
+        self.display_separator.grid(row=trajectory_row + 1, column=0, columnspan=2, sticky="ew", pady=6)
+        display_row = trajectory_row + 2
+        row = display_row
+        display_container, display_body, _ = self._make_collapsible(left, "Отображение на шаге")
+        display_container.grid(row=row, column=0, columnspan=2, sticky="ew")
+        row = 0
+        self.show_xg_var = tk.BooleanVar(value=False)
+        cb_xg = ttk.Checkbutton(display_body, text="Показывать Xg", variable=self.show_xg_var, command=self._redraw_if_ready)
         cb_xg.grid(row=row, column=0, columnspan=2, sticky="w")
-        self._bind_help(cb_xg, "Показывать на каждом шаге горизонтальную ось OXg — пунктирную опорную линию через текущую точку ОУ. Нужна для визуальной привязки углов ε и ϑ.")
+        self._bind_help(cb_xg, "Продолжить локальную горизонтальную ось Xg через текущую точку ОУ до обеих границ графика.")
         row += 1
-        self.show_epsilon_var = tk.BooleanVar(value=True)
-        cb_eps = ttk.Checkbutton(left, text="Показывать угол ε", variable=self.show_epsilon_var, command=self._redraw_if_ready)
+        self.show_yg_var = tk.BooleanVar(value=False)
+        cb_yg = ttk.Checkbutton(display_body, text="Показывать Yg", variable=self.show_yg_var, command=self._redraw_if_ready)
+        cb_yg.grid(row=row, column=0, columnspan=2, sticky="w")
+        self._bind_help(cb_yg, "Продолжить локальную вертикальную ось Yg через текущую точку ОУ до границ графика.")
+        row += 1
+        self.show_epsilon_var = tk.BooleanVar(value=False)
+        cb_eps = ttk.Checkbutton(display_body, text="Показывать угол ε", variable=self.show_epsilon_var, command=self._redraw_if_ready)
         cb_eps.grid(row=row, column=0, columnspan=2, sticky="w")
         self._bind_help(cb_eps, "Показывать дугу угла линии визирования ε (от оси OXg до направления на цель).")
         row += 1
-        self.show_miss_var = tk.BooleanVar(value=True)
-        cb_miss = ttk.Checkbutton(left, text="Показывать промах h", variable=self.show_miss_var, command=self._redraw_if_ready)
+        self.show_miss_var = tk.BooleanVar(value=False)
+        cb_miss = ttk.Checkbutton(display_body, text="Показывать промах h", variable=self.show_miss_var, command=self._redraw_if_ready)
         cb_miss.grid(row=row, column=0, columnspan=2, sticky="w")
         self._bind_help(cb_miss, "Показывать мгновенный промах h на каждом шаге траектории. Формула:\n    h = d² · λ̇ / V_р,\nгде d — текущая дистанция, λ̇ — угловая скорость ЛВ, V_р — скорость ракеты.")
         row += 1
-        self.show_h_dyn_var = tk.BooleanVar(value=True)
-        cb_h_dyn = ttk.Checkbutton(left, text="Показывать h_дин (динамическая)", variable=self.show_h_dyn_var, command=self._redraw_if_ready)
+        self.show_h_dyn_var = tk.BooleanVar(value=False)
+        cb_h_dyn = ttk.Checkbutton(display_body, text="Показывать h_дин (динамическая)", variable=self.show_h_dyn_var, command=self._redraw_if_ready)
         cb_h_dyn.grid(row=row, column=0, columnspan=2, sticky="w")
         self._bind_help(cb_h_dyn, (
             "Показывать установившуюся динамическую ошибку h_дин на каждом "
@@ -640,8 +683,8 @@ class MainWindow(tk.Frame):
             "Считается только при N_0 > 2, V_сб > 0 и J_Ц > 0; иначе н/д."
         ))
         row += 1
-        self.show_h_fluct_var = tk.BooleanVar(value=True)
-        cb_h_fluct = ttk.Checkbutton(left, text="Показывать σ_h (флюктуационная)", variable=self.show_h_fluct_var, command=self._redraw_if_ready)
+        self.show_h_fluct_var = tk.BooleanVar(value=False)
+        cb_h_fluct = ttk.Checkbutton(display_body, text="Показывать σ_h (флюктуационная)", variable=self.show_h_fluct_var, command=self._redraw_if_ready)
         cb_h_fluct.grid(row=row, column=0, columnspan=2, sticky="w")
         self._bind_help(cb_h_fluct, (
             "Показывать СКО флюктуационной ошибки σ_h на каждом шаге "
@@ -650,21 +693,43 @@ class MainWindow(tk.Frame):
         ))
         row += 1
 
-        btns = ttk.Frame(left)
-        btns.grid(row=row, column=0, columnspan=2, sticky="ew", pady=(10, 6))
-        for i in range(4):
+        self.show_angles_var = tk.BooleanVar(value=False)
+        angles_check = ttk.Checkbutton(display_body, text="Показывать углы метода", variable=self.show_angles_var,
+                                      command=self._redraw_if_ready)
+        angles_check.grid(row=row, column=0, columnspan=2, sticky="w")
+        self._bind_help(angles_check, "Показывать дуги углов метода и их текущие значения в градусах в таблице.")
+        row += 1
+        self.show_velocity_lines_var = tk.BooleanVar(value=False)
+        velocity_lines_check = ttk.Checkbutton(display_body, text="Пунктирные продолжения скоростей",
+                                              variable=self.show_velocity_lines_var, command=self._redraw_if_ready)
+        velocity_lines_check.grid(row=row, column=0, columnspan=2, sticky="w")
+        self._bind_help(velocity_lines_check, "Продолжить векторы скоростей ОУ и ОС пунктирными лучами до края графика.")
+        row += 1
+        self.show_los_extension_var = tk.BooleanVar(value=False)
+        los_check = ttk.Checkbutton(display_body, text="Продолжать линию визирования",
+                                   variable=self.show_los_extension_var, command=self._redraw_if_ready)
+        los_check.grid(row=row, column=0, columnspan=2, sticky="w")
+        self._bind_help(los_check, "Продолжить текущую линию визирования пунктиром за ОУ и ОС до границ графика.")
+        row = display_row + 1
+
+        btns = self.navigation_bar = ttk.Frame(self.plot_toolbar)
+        btns.grid(row=1, column=0, columnspan=2, sticky="ew")
+        for i in range(5):
             btns.columnconfigure(i, weight=1)
-        btn_build = ttk.Button(btns, text="Построить", command=self.build_trajectory)
+        btn_build = ttk.Button(btns, text="Начать", command=self.build_trajectory)
         btn_build.grid(row=0, column=0, sticky="ew", padx=2)
         self.btn_prev = ttk.Button(btns, text="Назад", command=self.prev_step, state="disabled")
         self.btn_prev.grid(row=0, column=1, sticky="ew", padx=2)
-        self.btn_next = ttk.Button(btns, text="Вперед", command=self.next_step, state="disabled")
+        self.btn_next = ttk.Button(btns, text="Вперёд", command=self.next_step)
         self.btn_next.grid(row=0, column=2, sticky="ew", padx=2)
+        self.btn_finish = ttk.Button(btns, text="Закончить", command=self.finish_trajectory)
+        self.btn_finish.grid(row=0, column=3, sticky="ew", padx=2)
         btn_clear = ttk.Button(btns, text="Очистить", command=self.clear_all)
-        btn_clear.grid(row=0, column=3, sticky="ew", padx=2)
-        self._bind_help(btn_build, "Запускает симуляцию по введённым параметрам и рисует траекторию (с подсветкой текущего шага).")
+        btn_clear.grid(row=0, column=4, sticky="ew", padx=2)
+        self._bind_help(btn_build, "Начать новое построение: показать только исходные положения. Кнопка «Вперёд» рассчитывает и добавляет один шаг.")
         self._bind_help(self.btn_prev, "Перейти на один дискретный шаг назад. Параметры шага и графика обновляются.")
-        self._bind_help(self.btn_next, "Перейти на один дискретный шаг вперёд.")
+        self._bind_help(self.btn_next, "Рассчитать и построить один следующий шаг. После «Назад» — показать ранее рассчитанный шаг. Масштаб подбирается автоматически.")
+        self._bind_help(self.btn_finish, "Рассчитать оставшиеся шаги до критерия остановки и показать всю траекторию. Ctrl+= увеличивает шрифты; Ctrl+- уменьшает, Ctrl+0 возвращает исходный размер.")
         self._bind_help(btn_clear, "Очистить текущий результат и график. Сохранённые траектории при этом остаются — их удаляют отдельными кнопками.")
         row += 1
 
@@ -676,12 +741,11 @@ class MainWindow(tk.Frame):
 
         ttk.Separator(left, orient="horizontal").grid(row=row, column=0, columnspan=2, sticky="ew", pady=8)
         row += 1
-        ttk.Label(left, text="Параметры текущего шага").grid(row=row, column=0, columnspan=2, sticky="w")
-        row += 1
-
+        step_container, step_body, _ = self._make_collapsible(left, "Параметры текущего шага")
+        step_container.grid(row=row, column=0, columnspan=2, sticky="ew")
         self.step_info = tk.StringVar(value="Нет данных")
-        step_info_label = ttk.Label(left, textvariable=self.step_info, justify="left", wraplength=400, relief="solid", padding=8)
-        step_info_label.grid(row=row, column=0, columnspan=2, sticky="ew")
+        step_info_label = ttk.Label(step_body, textvariable=self.step_info, justify="left", wraplength=400, relief="solid", padding=8)
+        step_info_label.grid(row=0, column=0, columnspan=2, sticky="ew")
         self._bind_help(step_info_label, (
             "Параметры текущего дискретного шага:\n"
             "  t — модельное время; d — дистанция ОУ-цель;\n"
@@ -697,12 +761,11 @@ class MainWindow(tk.Frame):
 
         ttk.Separator(left, orient="horizontal").grid(row=row, column=0, columnspan=2, sticky="ew", pady=8)
         row += 1
-        ttk.Label(left, text="Оценка эффективности").grid(row=row, column=0, columnspan=2, sticky="w")
-        row += 1
-
+        efficiency_container, efficiency_body, _ = self._make_collapsible(left, "Оценка эффективности")
+        efficiency_container.grid(row=row, column=0, columnspan=2, sticky="ew")
         self.efficiency_info = tk.StringVar(value="Нет данных")
-        efficiency_label = ttk.Label(left, textvariable=self.efficiency_info, justify="left", wraplength=400, relief="solid", padding=8)
-        efficiency_label.grid(row=row, column=0, columnspan=2, sticky="ew")
+        efficiency_label = ttk.Label(efficiency_body, textvariable=self.efficiency_info, justify="left", wraplength=400, relief="solid", padding=8)
+        efficiency_label.grid(row=0, column=0, columnspan=2, sticky="ew")
         self._bind_help(efficiency_label, (
             "Сводка эффективности по всей траектории:\n"
             "  Рейтинг: высокая (контакт) / низкая (расхождение) / не достигнута.\n"
@@ -712,7 +775,7 @@ class MainWindow(tk.Frame):
         ))
 
         self.plots_notebook = ttk.Notebook(right)
-        self.plots_notebook.grid(row=0, column=0, sticky="nsew")
+        self.plots_notebook.grid(row=1, column=0, sticky="nsew")
 
         trajectory_tab = ttk.Frame(self.plots_notebook)
         trajectory_tab.rowconfigure(0, weight=1)
@@ -720,18 +783,17 @@ class MainWindow(tk.Frame):
         self.plots_notebook.add(trajectory_tab, text="Траектория")
 
         self.fig = Figure(figsize=(10, 8), dpi=100)
-        self.fig.subplots_adjust(left=0.045, right=0.988, bottom=0.075, top=0.945)
-        self.ax = self.fig.add_subplot(111)
-        self.ax.set_title("Дискретное графическое построение методов наведения")
-        self.ax.set_xlabel("x, м")
-        self.ax.set_ylabel("z, м")
-        self.ax.grid(True, alpha=0.45)
+        self.ax = self.fig.add_axes([0.045, 0.08, 0.68, 0.84])
+        self.table_ax = self.fig.add_axes([0.765, 0.12, 0.22, 0.76])
+        self.ax.set_axis_off()
+        self.table_ax.set_axis_off()
         self.canvas = FigureCanvasTkAgg(self.fig, master=trajectory_tab)
         self.canvas.get_tk_widget().grid(row=0, column=0, sticky="nsew")
         self.canvas.mpl_connect("scroll_event", self._on_plot_scroll)
         self.canvas.mpl_connect("button_press_event", self._on_plot_button_press)
         self.canvas.mpl_connect("button_release_event", self._on_plot_button_release)
         self.canvas.mpl_connect("motion_notify_event", self._on_plot_motion)
+        self.table_help = TableHelp(self)
 
         profile_tab = ttk.Frame(self.plots_notebook)
         profile_tab.rowconfigure(0, weight=1)
@@ -773,7 +835,7 @@ class MainWindow(tk.Frame):
     def _bind_help(self, widget, text):
         widget.bind("<Button-3>", lambda event, t=text: self._show_help_popup(event, t))
 
-    def _make_collapsible(self, parent, title, expanded=True):
+    def _make_collapsible(self, parent, title, expanded=False):
         container = ttk.Frame(parent)
         container.columnconfigure(0, weight=1)
         body = ttk.Frame(container)
@@ -797,7 +859,7 @@ class MainWindow(tk.Frame):
             container,
             textvariable=arrow_var,
             cursor="hand2",
-            font=("TkDefaultFont", 10, "bold"),
+            font=(self.font_family, 10, "bold"),
         )
         header.grid(row=0, column=0, sticky="ew", pady=(2, 2))
         header.bind("<Button-1>", toggle)
@@ -805,7 +867,18 @@ class MainWindow(tk.Frame):
         update_header()
         if not state["expanded"]:
             body.grid_remove()
+        self._sections[title] = dict(container=container, body=body, header=header, state=state)
         return container, body, header
+
+    def toggle_sidebar(self):
+        self._sidebar_visible = not self._sidebar_visible
+        if self._sidebar_visible:
+            self.sidebar.grid()
+            self.sidebar_toggle.configure(text="Скрыть настройки")
+        else:
+            self.sidebar.grid_remove()
+            self.sidebar_toggle.configure(text="Показать настройки")
+        self.canvas.draw_idle()
 
     def _show_help_popup(self, event, text):
         existing = getattr(self, "_help_popup", None)
@@ -830,7 +903,7 @@ class MainWindow(tk.Frame):
             fg="#222",
             padx=10,
             pady=8,
-            font=("TkDefaultFont", 9),
+            font=(self.font_family, 9),
             anchor="w",
         )
         lbl.pack(fill="both", padx=1, pady=1)
@@ -885,6 +958,7 @@ class MainWindow(tk.Frame):
 
     def _render_formula(self, latex: str, fontsize: int = 12,
                         color: str = "#222", bg: str = "#fffbf2") -> tk.PhotoImage:
+        fontsize += self._font_delta
         cache_key = (latex, fontsize, color, bg)
         cached = self._formula_cache.get(cache_key)
         if cached is not None:
@@ -957,15 +1031,13 @@ class MainWindow(tk.Frame):
     def _result_display_name(self):
         if self.result is None:
             return ""
+        params = self.result.states[0].params
         if self.result.method == PROPORTIONAL_METHOD:
-            return f"{self.result.method}, N={self.navconst_var.get():.2f}"
+            return f"{self.result.method}, N={params['nav_const']:.2f}"
         if self.result.method == PD_METHOD:
-            return f"{self.result.method}, Nп={self.navconst_var.get():.2f}, Nд={self.navconst_d_var.get():.2f}"
+            return f"{self.result.method}, Nп={params['nav_const_p']:.2f}, Nд={params['nav_const_d']:.2f}"
         if self.result.method == DIRECT_LEAD_METHOD:
-            try:
-                lead = float(self.lead_angle_var.get().replace(",", ".").strip())
-            except ValueError:
-                lead = 0.0
+            lead = params['lead_angle_deg']
             return f"{self.result.method}, ψ={lead:.2f}°"
         return self.result.method
 
@@ -975,9 +1047,10 @@ class MainWindow(tk.Frame):
             self.efficiency_info.set("Нет данных")
             return
 
-        distances = np.array([state.distance for state in self.result.states], dtype=float)
-        miss_values = np.array([state.params.get("miss_abs", np.nan) for state in self.result.states], dtype=float)
-        acc_values = np.array([abs(state.params.get("normal_acc_real", np.nan)) for state in self.result.states], dtype=float)
+        visible_states = self.result.states[:self.current_step + 1]
+        distances = np.array([state.distance for state in visible_states], dtype=float)
+        miss_values = np.array([state.params.get("miss_abs", np.nan) for state in visible_states], dtype=float)
+        acc_values = np.array([abs(state.params.get("normal_acc_real", np.nan)) for state in visible_states], dtype=float)
 
         min_distance_idx = int(np.nanargmin(distances))
         finite_miss = miss_values[np.isfinite(miss_values)]
@@ -987,7 +1060,11 @@ class MainWindow(tk.Frame):
         h_avg = float(np.nanmean(finite_miss)) if finite_miss.size else None
         a_max = float(np.nanmax(finite_acc)) if finite_acc.size else None
 
-        if self.result.hit:
+        finished = self._session.done and self.current_step == len(self.result.states) - 1
+        if not finished:
+            rating = "расчёт продолжается"
+            outcome = "построена только текущая часть траектории"
+        elif self.result.hit:
             rating = "высокая"
             outcome = f"контакт, t = {self.result.hit_time:.2f} с"
         elif self.result.stopped_by_divergence:
@@ -1025,9 +1102,12 @@ class MainWindow(tk.Frame):
             self._draw_step(self.current_step)
 
     def _on_plot_scroll(self, event):
-        if event.inaxes != self.ax or event.xdata is None or event.ydata is None:
+        if self.result is None or event.inaxes != self.ax or event.xdata is None or event.ydata is None:
             return
-        scale = 1 / 1.2 if event.button == "up" else 1.2
+        new_zoom = float(np.clip(self._plot_zoom * (1.2 if event.button == "up" else 1 / 1.2), .2, 8.))
+        scale = self._plot_zoom / new_zoom
+        self._plot_zoom = new_zoom
+        self._pan_start = None
         xlim = self.ax.get_xlim()
         ylim = self.ax.get_ylim()
         x_span = (xlim[1] - xlim[0]) * scale
@@ -1036,44 +1116,42 @@ class MainWindow(tk.Frame):
         rel_y = (event.ydata - ylim[0]) / (ylim[1] - ylim[0])
         self.ax.set_xlim(event.xdata - x_span * rel_x, event.xdata + x_span * (1.0 - rel_x))
         self.ax.set_ylim(event.ydata - y_span * rel_y, event.ydata + y_span * (1.0 - rel_y))
+        scale_drawing(self.ax, self._plot_zoom, self._font_delta)
         self.canvas.draw_idle()
 
     def _on_plot_button_press(self, event):
-        if event.inaxes != self.ax or event.button != 1 or event.xdata is None or event.ydata is None:
+        if event.inaxes != self.ax or event.button != 1 or event.x is None or event.y is None:
             return
+        # Freeze the transform before changing limits. Data coordinates from the
+        # next mouse event already use the moved view and cause feedback jitter.
         self._pan_start = {
-            "x": event.xdata,
-            "y": event.ydata,
-            "xlim": self.ax.get_xlim(),
-            "ylim": self.ax.get_ylim(),
+            "pixel": np.array([event.x, event.y], dtype=float),
+            "inverse": self.ax.transData.inverted().frozen(),
+            "xlim": np.array(self.ax.get_xlim()),
+            "ylim": np.array(self.ax.get_ylim()),
         }
 
     def _on_plot_button_release(self, event):
         if event.button == 1:
             self._pan_start = None
-
-    def _on_plot_motion(self, event):
-        if self._pan_start is None or event.inaxes != self.ax or event.xdata is None or event.ydata is None:
-            return
-        dx = event.xdata - self._pan_start["x"]
-        dy = event.ydata - self._pan_start["y"]
-        xlim = self._pan_start["xlim"]
-        ylim = self._pan_start["ylim"]
-        self.ax.set_xlim(xlim[0] - dx, xlim[1] - dx)
-        self.ax.set_ylim(ylim[0] - dy, ylim[1] - dy)
-        now = time.monotonic()
-        if now - self._last_pan_draw >= 1.0 / 45.0:
-            self._last_pan_draw = now
             self.canvas.draw_idle()
 
-    def _update_nav_buttons(self):
-        if self.result is None:
-            self.btn_prev.configure(state="disabled")
-            self.btn_next.configure(state="disabled")
+    def _on_plot_motion(self, event):
+        if self._pan_start is None or event.x is None or event.y is None:
             return
-        last_idx = len(self.sampled_missile) - 1
-        self.btn_prev.configure(state=("normal" if self.current_step > 0 else "disabled"))
-        self.btn_next.configure(state=("normal" if self.current_step < last_idx else "disabled"))
+        pan = self._pan_start
+        inverse = pan["inverse"]
+        shift = inverse.transform([event.x, event.y]) - inverse.transform(pan["pixel"])
+        self.ax.set_xlim(pan["xlim"] - shift[0])
+        self.ax.set_ylim(pan["ylim"] - shift[1])
+        self.canvas.draw_idle()
+
+    def _update_nav_buttons(self):
+        self.btn_prev.configure(state=("normal" if not self._finishing and self.result is not None and self.current_step > 0 else "disabled"))
+        can_advance = not self._finishing and (self.result is None or self.current_step < len(self.result.states) - 1
+                                              or not self._session.done)
+        self.btn_next.configure(state=("normal" if can_advance else "disabled"))
+        self.btn_finish.configure(state=("normal" if can_advance else "disabled"))
 
     def _refresh_history_listbox(self):
         if not hasattr(self, "history_listbox"):
@@ -1102,8 +1180,8 @@ class MainWindow(tk.Frame):
             return
         self.history.append({
             "method": self._result_display_name(),
-            "missile": self.sampled_missile.copy(),
-            "target": self.sampled_target.copy(),
+            "missile": self.sampled_missile[:self.current_step + 1].copy(),
+            "target": self.sampled_target[:self.current_step + 1].copy(),
             "color": COLOR_MAP[self.history_color_var.get()],
             "style": STYLE_MAP[self.history_style_var.get()],
         })
@@ -1111,105 +1189,82 @@ class MainWindow(tk.Frame):
 
     def build_trajectory(self):
         try:
-            missile_pos = vec(self._f("mx"), self._f("mz"))
-            missile_speed = self._f("mspeed")
-            missile_course = from_deg(self._f("mcourse"))
-            max_normal_acc = self._f("man")
-
-            target_pos = vec(self._f("tx"), self._f("tz"))
-            target_speed = self._f("tspeed")
-            target_course = from_deg(self._f("tcourse"))
-
-            wind = vec(self._f("windx"), self._f("windz"))
-            dt = self._f("dt")
-            tmax = self._f("tmax")
-            hit = self._f("hit")
-
+            parameters = {key: self._f(key) for key in self.vars}
+            if not all(np.isfinite(value) for value in parameters.values()):
+                raise ValueError("Введите конечные числовые значения параметров.")
+            if parameters["dt"] <= 0 or parameters["tmax"] < 0:
+                raise ValueError("Шаг dt должен быть положительным, t_max — неотрицательным.")
+            if any(parameters[key] < 0 for key in ("mspeed", "tspeed", "man", "hit")):
+                raise ValueError("Скорости, предел ускорения и радиус контакта должны быть неотрицательными.")
+            common = (
+                vec(parameters["mx"], parameters["mz"]), parameters["mspeed"], from_deg(parameters["mcourse"]),
+                vec(parameters["tx"], parameters["tz"]), parameters["tspeed"], from_deg(parameters["tcourse"]),
+                vec(parameters["windx"], parameters["windz"]), parameters["dt"], parameters["tmax"],
+                parameters["hit"], parameters["man"],
+            )
             method = self.method_var.get()
-            if method == "Прямой метод":
-                self.result = simulate_direct_discrete(
-                    missile_pos, missile_speed, missile_course,
-                    target_pos, target_speed, target_course,
-                    wind, dt, tmax, hit, max_normal_acc
-                )
-            elif method == DIRECT_LEAD_METHOD:
-                lead_angle = float(self.lead_angle_var.get().replace(",", ".").strip())
-                self.result = simulate_direct_lead_discrete(
-                    missile_pos, missile_speed, missile_course,
-                    target_pos, target_speed, target_course,
-                    wind, dt, tmax, hit, max_normal_acc,
-                    lead_angle
-                )
-            elif method == PURSUIT_METHOD:
-                self.result = simulate_pursuit_discrete(
-                    missile_pos, missile_speed, missile_course,
-                    target_pos, target_speed, target_course,
-                    wind, dt, tmax, hit, max_normal_acc
-                )
-            elif method == "Параллельное сближение":
-                self.result = simulate_parallel_discrete(
-                    missile_pos, missile_speed, missile_course,
-                    target_pos, target_speed, target_course,
-                    wind, dt, tmax, hit, max_normal_acc
-                )
+            functions = {
+                "Прямой метод": simulate_direct_discrete,
+                DIRECT_LEAD_METHOD: simulate_direct_lead_discrete,
+                PURSUIT_METHOD: simulate_pursuit_discrete,
+                "Параллельное сближение": simulate_parallel_discrete,
+                PROPORTIONAL_METHOD: simulate_proportional_discrete,
+                PD_METHOD: simulate_pd_discrete,
+            }
+            extra = ()
+            if method == DIRECT_LEAD_METHOD:
+                extra = (float(self.lead_angle_var.get().replace(",", ".").strip()),)
             elif method == PD_METHOD:
-                self.result = simulate_pd_discrete(
-                    missile_pos, missile_speed, missile_course,
-                    target_pos, target_speed, target_course,
-                    wind, dt, tmax, hit, max_normal_acc,
-                    self.navconst_var.get(),
-                    self.navconst_d_var.get()
-                )
-            else:
-                nav_const = self.navconst_var.get()
-                if nav_const >= 19.999:
-                    self.result = simulate_parallel_discrete(
-                        missile_pos, missile_speed, missile_course,
-                        target_pos, target_speed, target_course,
-                        wind, dt, tmax, hit, max_normal_acc
-                    )
+                extra = (self.navconst_var.get(), self.navconst_d_var.get())
+            elif method == PROPORTIONAL_METHOD:
+                if self.navconst_var.get() >= 19.999:
+                    method = "Параллельное сближение"
                 else:
-                    self.result = simulate_proportional_discrete(
-                        missile_pos, missile_speed, missile_course,
-                        target_pos, target_speed, target_course,
-                        wind, dt, tmax, hit, max_normal_acc,
-                        nav_const
-                    )
-
-            self.sampled_missile, self.sampled_target, self.sampled_times, self.sampled_state_idx = make_step_arrays(self.result)
-            self._compute_efficiency()
-            self.current_step = 0
-            self._draw_step(self.current_step)
-            self._update_nav_buttons()
-
-            if self.result.hit:
-                status = f"Останов: условный контакт, t = {self.result.hit_time:.2f} с."
-            elif self.result.stopped_by_divergence:
-                status = "Останов: ОУ начал удаляться от ОС."
-            else:
-                status = f"Останов: {self.result.stop_reason}."
-            self.info.set(f"{self._result_display_name()}. Число дискретных точек = {len(self.sampled_missile)}. {status}")
+                    extra = (self.navconst_var.get(),)
+            if not all(np.isfinite(value) for value in extra):
+                raise ValueError("Введите конечные числовые значения коэффициентов.")
+            session = functions[method](*common, *extra, incremental=True)
+            session.advance()  # Only t = 0; no future trajectory is calculated.
+            self._cancel_finish()
             self._store_current_history()
+            self._session = session
+            self._run_parameters = parameters
+            self.result = session.result
+            self.current_step = 0
+            self._refresh_calculated_view()
         except Exception as exc:
             messagebox.showerror("Ошибка", str(exc))
 
-    def _set_view_limits(self):
+    def _refresh_calculated_view(self):
+        self.sampled_missile, self.sampled_target, self.sampled_times, self.sampled_state_idx = make_step_arrays(self.result)
+        self._draw_step(self.current_step)
+        self._update_nav_buttons()
+        at_end = self._session.done and self.current_step == len(self.result.states) - 1
+        status = f"Останов: {self.result.stop_reason}." if at_end else "Для следующего шага нажмите «Вперёд»."
+        self.info.set(f"{self.result.method}. Шаг {self.current_step}, t = {self.sampled_times[self.current_step]:.2f} с. {status}")
+
+    def _set_view_limits(self, extra_points=()):
         if self.sampled_missile is None or self.sampled_target is None:
             return
-        groups = [self.sampled_missile, self.sampled_target]
-        if self.show_history_var.get():
+        end = self.current_step + 1
+        if self.autoscale_var.get():
+            groups = [self.sampled_missile[max(0, end - 3):end], self.sampled_target[end - 1:end]]
+        else:
+            groups = [self.sampled_missile[:end], self.sampled_target[:end], np.zeros((1, 2))]
+        if len(extra_points):
+            groups.append(np.array(extra_points))
+        if self.show_history_var.get() and not self.autoscale_var.get():
             selected = set(self._selected_history_indices())
             for i, h in enumerate(self.history):
                 if selected and i not in selected:
                     continue
                 groups += [h["missile"], h["target"]]
         allp = np.vstack(groups)
-        xmin, ymin = np.min(allp, axis=0)
-        xmax, ymax = np.max(allp, axis=0)
-        dx = max(xmax - xmin, 1.0)
-        dy = max(ymax - ymin, 1.0)
-        self.ax.set_xlim(xmin - 0.08 * dx, xmax + 0.08 * dx)
-        self.ax.set_ylim(ymin - 0.12 * dy, ymax + 0.12 * dy)
+        lower, upper = np.min(allp, axis=0), np.max(allp, axis=0)
+        span = max(float(np.max(upper - lower)), 1.0)
+        padding = span * .14
+        self.ax.set_xlim(lower[0] - padding, upper[0] + padding)
+        self.ax.set_ylim(lower[1] - padding, upper[1] + padding)
 
     def _draw_history(self):
         if not self.show_history_var.get():
@@ -1224,10 +1279,12 @@ class MainWindow(tk.Frame):
 
     def _reset_profile_axes(self):
         self.profile_ax_acc.clear()
+        configure_plot_ticks(self.profile_ax_acc)
         self.profile_ax_acc.set_title("Нормальная перегрузка a_n(t)")
         self.profile_ax_acc.set_ylabel("|a_n|, м/с²")
         self.profile_ax_acc.grid(True, alpha=0.45)
         self.profile_ax_miss.clear()
+        configure_plot_ticks(self.profile_ax_miss)
         self.profile_ax_miss.set_title("Мгновенный промах h(t)")
         self.profile_ax_miss.set_xlabel("t, с")
         self.profile_ax_miss.set_ylabel("|h|, м")
@@ -1241,11 +1298,13 @@ class MainWindow(tk.Frame):
             self.profile_ax_miss.text(0.5, 0.5, "Нет данных", transform=self.profile_ax_miss.transAxes,
                                       ha="center", va="center", color="#888", fontsize=11)
             self.profile_canvas.draw_idle()
+            self._scale_figure_fonts(self.profile_fig)
             return
 
-        times = np.array([s.time for s in self.result.states], dtype=float)
-        acc = np.array([abs(s.params.get("normal_acc_real", np.nan)) for s in self.result.states], dtype=float)
-        miss = np.array([abs(s.params.get("miss_abs", np.nan)) for s in self.result.states], dtype=float)
+        visible_states = self.result.states[:self.current_step + 1]
+        times = np.array([s.time for s in visible_states], dtype=float)
+        acc = np.array([abs(s.params.get("normal_acc_real", np.nan)) for s in visible_states], dtype=float)
+        miss = np.array([abs(s.params.get("miss_abs", np.nan)) for s in visible_states], dtype=float)
 
         cur_time = None
         if self.sampled_state_idx is not None and 0 <= self.current_step < len(self.sampled_state_idx):
@@ -1281,142 +1340,15 @@ class MainWindow(tk.Frame):
                            label=f"текущий шаг (t = {cur_time:.2f} с)")
             if h_max > 0 and h_max / max(h_min, 1e-9) > 50:
                 ax.set_yscale("log")
+                ax.yaxis.set_major_formatter(GostLogFormatter())
+                ax.yaxis.set_minor_formatter(NullFormatter())
             ax.legend(loc="best", fontsize=8)
         else:
             ax.text(0.5, 0.5, "Нет данных о промахе", transform=ax.transAxes,
                     ha="center", va="center", color="#888", fontsize=10)
 
+        self._scale_figure_fonts(self.profile_fig)
         self.profile_canvas.draw_idle()
-
-    def _draw_base(self):
-        self.ax.clear()
-        self.ax.grid(True, alpha=0.45)
-        self.ax.set_title("Дискретное графическое построение методов наведения")
-        self.ax.set_xlabel("x, м")
-        self.ax.set_ylabel("z, м")
-
-        self._draw_history()
-
-        if self.result is None:
-            self.canvas.draw()
-            return
-
-        mp = self.sampled_missile
-        tp = self.sampled_target
-
-        self.ax.plot(mp[:, 0], mp[:, 1], color="black", linewidth=1.8, label="Траектория ОУ")
-        self.ax.plot(tp[:, 0], tp[:, 1], color="red", linewidth=1.6, linestyle="-", label="Траектория ОС")
-        self.ax.scatter(mp[:, 0], mp[:, 1], marker="o", color="black", s=9, alpha=0.7)
-        self.ax.scatter(tp[:, 0], tp[:, 1], marker="o", color="red", s=9, alpha=0.7)
-
-        los_segments = np.stack((mp, tp), axis=1)
-        self.ax.add_collection(
-            LineCollection(
-                los_segments,
-                colors="0.45",
-                linestyles=(0, (4, 4)),
-                linewidths=0.9,
-                alpha=0.9,
-                zorder=1,
-            )
-        )
-
-        label_stride = max(1, int(np.ceil(len(mp) / MAX_STEP_LABELS)))
-        for i in range(0, len(mp), label_stride):
-            p_i = mp[i]
-            c_i = tp[i]
-            self.ax.text(p_i[0] + 55, p_i[1] - 85, f"Ос{i}", color="black", fontsize=9, alpha=0.95)
-            self.ax.text(c_i[0] + 55, c_i[1] + 55, f"Оц{i}", color="red", fontsize=9, alpha=0.95)
-            if self.show_miss_var.get() and i < len(self.sampled_state_idx):
-                state_i = self.result.states[self.sampled_state_idx[i]]
-                miss = state_i.params.get("miss_abs")
-                if miss is not None:
-                    mid = (p_i + c_i) * 0.5
-                    self.ax.text(
-                        mid[0] + 80,
-                        mid[1] - 120,
-                        f"h{i}={miss:.1f} м",
-                        color="#2ca02c",
-                        fontsize=8,
-                        bbox=dict(boxstyle="round,pad=0.18", facecolor="white", edgecolor="#2ca02c", alpha=0.82),
-                        zorder=8,
-                    )
-
-        if self.result.hit:
-            hit_pt = self.result.states[self.result.hit_index].target_pos
-            self.ax.add_patch(
-                RegularPolygon(
-                    (hit_pt[0], hit_pt[1]),
-                    numVertices=8,
-                    radius=180,
-                    orientation=0.0,
-                    fill=False,
-                    edgecolor="black",
-                    linewidth=1.2,
-                )
-            )
-
-        if self.efficiency is not None:
-            min_idx = self.efficiency["min_distance_idx"]
-            if 0 <= min_idx < len(mp):
-                p_min = mp[min_idx]
-                c_min = tp[min_idx]
-                mid = (p_min + c_min) * 0.5
-                self.ax.plot(
-                    [p_min[0], c_min[0]],
-                    [p_min[1], c_min[1]],
-                    color="#2ca02c",
-                    linewidth=2.6,
-                    linestyle="-",
-                    zorder=9,
-                    label="Минимальная дистанция",
-                )
-                self.ax.plot([p_min[0], c_min[0]], [p_min[1], c_min[1]], linestyle="None", marker="o", color="#2ca02c", ms=7, zorder=10)
-                self.ax.text(
-                    mid[0] + 120,
-                    mid[1] + 120,
-                    f"R_min={self.efficiency['min_distance']:.1f} м",
-                    color="#2ca02c",
-                    fontsize=10,
-                    fontweight="bold",
-                    bbox=dict(boxstyle="round,pad=0.25", facecolor="white", edgecolor="#2ca02c", alpha=0.9),
-                    zorder=11,
-                )
-
-        self._set_view_limits()
-        self.ax.legend(loc="best")
-
-
-
-    @staticmethod
-    def _ang_deg(v):
-        return float(np.rad2deg(np.arctan2(v[1], v[0])))
-
-    @staticmethod
-    def _wrap_deg(angle):
-        return ((float(angle) + 180.0) % 360.0) - 180.0
-
-    def _draw_angle_arc(self, center, from_dir, to_dir, radius, color, label, text_radius=None, text_shift=(0.0, 0.0), linewidth=2.2, fontsize=12, min_visual_angle_deg=None):
-        a1 = self._ang_deg(normalize(from_dir))
-        a2 = self._ang_deg(normalize(to_dir))
-        delta_real = self._wrap_deg(a2 - a1)
-        if abs(delta_real) < 1e-6:
-            return
-        delta_draw = delta_real
-        if min_visual_angle_deg is not None and abs(delta_draw) < float(min_visual_angle_deg):
-            delta_draw = np.sign(delta_draw) * float(min_visual_angle_deg)
-        if delta_draw >= 0.0:
-            theta1 = a1
-            theta2 = a1 + delta_draw
-        else:
-            theta1 = a1 + delta_draw
-            theta2 = a1
-        self.ax.add_patch(Arc((center[0], center[1]), 2*radius, 2*radius, angle=0.0, theta1=theta1, theta2=theta2, color=color, linewidth=linewidth, zorder=9))
-        mid = a1 + 0.5 * delta_draw
-        tr = radius + (70.0 if text_radius is None else text_radius)
-        tx = center[0] + tr * np.cos(np.deg2rad(mid)) + text_shift[0]
-        ty = center[1] + tr * np.sin(np.deg2rad(mid)) + text_shift[1]
-        self.ax.text(tx, ty, label, color=color, fontsize=fontsize, fontweight="bold", zorder=10)
 
     def _read_float(self, key, default=0.0):
         var = self.vars.get(key)
@@ -1439,7 +1371,7 @@ class MainWindow(tk.Frame):
         jc = self._read_float("jc", 0.0)
         gus1 = self._read_float("gus1", 0.0)
         tuk = self._read_float("tuk", 0.0)
-        n0 = float(self.navconst_var.get())
+        n0 = float(state.params.get("nav_const", state.params.get("nav_const_p", self.navconst_var.get())))
 
         r = float(state.distance)
         v_close = float(state.params.get("closing_speed", 0.0))
@@ -1480,392 +1412,108 @@ class MainWindow(tk.Frame):
                 lines.append(f"σ_h = {sigma_h:.2f} м  (С5.75)")
         return "\n".join(lines)
 
-    def _draw_direct_step(self, state, step_idx, p, c):
-        los = c - p
-        los_dir = normalize(los)
-        vr_dir = normalize(state.missile_ground_vel)
-        vt_dir = normalize(state.target_ground_vel)
-
-        self.ax.plot([p[0]], [p[1]], "ko", ms=7, zorder=7)
-        self.ax.plot([c[0]], [c[1]], "o", color="red", ms=7, zorder=7)
-
-        if self.show_xg_var.get():
-            self.ax.plot([p[0] - 1600, p[0] + 2600], [p[1], p[1]], color="0.45", linestyle="--", linewidth=1.1)
-            self.ax.text(p[0] + 2650, p[1] + 20, "OXg", color="0.35", fontsize=10)
-
-        self.ax.plot([p[0], c[0]], [p[1], c[1]], color="#ff8c00", linewidth=1.6, linestyle="-", zorder=6)
-        self.ax.text((p[0] + c[0]) * 0.5, (p[1] + c[1]) * 0.5 + 120, "ЛВ", color="#ff8c00", fontsize=11)
-
-        vr_end = p + vr_dir * 900.0
-        self.ax.arrow(p[0], p[1], vr_end[0] - p[0], vr_end[1] - p[1], color="#1f77b4", width=2.8, head_width=42.0, length_includes_head=True, zorder=5)
-        self.ax.text(vr_end[0] + 35, vr_end[1] + 25, "Vр", color="#1f77b4", fontsize=11)
-
-        vt_end = c + vt_dir * 850.0
-        self.ax.arrow(c[0], c[1], vt_end[0] - c[0], vt_end[1] - c[1], color="red", width=2.6, head_width=40.0, length_includes_head=True, zorder=5)
-        self.ax.text(vt_end[0] + 40, vt_end[1] + 35, "Vц", color="red", fontsize=11)
-
-        eps = state.params["eps_deg"]
-        theta = state.params["theta_deg"]
-        jc = state.params["jc_deg"]
-        delta = state.params["delta"]
-        if self.show_epsilon_var.get():
-            self._draw_angle_arc(p, np.array([1.0, 0.0]), los_dir, 380.0, "#ff8c00", "ε", text_shift=(18.0, 12.0), linewidth=2.0)
-
-        panel_text = (
-            f"t = {self.sampled_times[step_idx]:.2f} с\n"
-            f"d = {state.distance:.2f} м\n"
-            f"ε = {eps:.2f}°\n"
-            f"ϑ = {theta:.2f}°\n"
-            f"jц = {jc:.2f}°\n"
-            f"ωε = {state.params['los_rate_deg_s']:.3f}°/с\n"
-            f"h = {state.params['miss_abs']:.2f} м\n"
-            f"Δ = {delta:.2f}°"
-        )
-        err_text = self._format_step_errors(state)
-        if err_text:
-            panel_text = panel_text + "\n" + err_text
-        self.step_info.set(panel_text)
-        self.ax.text(
-            0.02, 0.02, panel_text,
-            transform=self.ax.transAxes,
-            ha="left", va="bottom", fontsize=10,
-            bbox=dict(boxstyle="round,pad=0.35", facecolor="white", edgecolor="0.35", alpha=0.9),
-            zorder=20,
-        )
-
-    def _draw_parallel_step(self, state, step_idx, p, c):
-        los = c - p
-        los_dir = normalize(los)
-        vr = state.missile_ground_vel.copy()
-        vc = state.target_ground_vel.copy()
-
-        self.ax.plot([p[0]], [p[1]], "ko", ms=7, zorder=7)
-        self.ax.plot([c[0]], [c[1]], "o", color="red", ms=7, zorder=7)
-
-        if self.show_xg_var.get():
-            self.ax.plot([p[0] - 1400, p[0] + 2600], [p[1], p[1]], color="0.45", linestyle="--", linewidth=1.0)
-            self.ax.text(p[0] + 2650, p[1] + 20, "Xg", color="0.35", fontsize=10)
-
-        self.ax.plot([p[0], c[0]], [p[1], c[1]], color="#ff8c00", linewidth=1.4, zorder=6)
-        self.ax.text((p[0] + c[0]) * 0.5, (p[1] + c[1]) * 0.5 + 110, "R", color="#ff8c00", fontsize=11)
-
-        vr_end = p + normalize(vr) * 900.0
-        vc_end = c + normalize(vc) * 850.0
-        self.ax.arrow(p[0], p[1], vr_end[0] - p[0], vr_end[1] - p[1], color="#1f77b4", width=2.8, head_width=42.0, length_includes_head=True, zorder=5)
-        self.ax.text(vr_end[0] + 35, vr_end[1] + 25, "Vр", color="#1f77b4", fontsize=11)
-        self.ax.arrow(c[0], c[1], vc_end[0] - c[0], vc_end[1] - c[1], color="red", width=2.6, head_width=40.0, length_includes_head=True, zorder=5)
-        self.ax.text(vc_end[0] + 35, vc_end[1] + 25, "Vц", color="red", fontsize=11)
-
-        q_p = signed_angle_deg(los_dir, normalize(vr))
-        q_c = signed_angle_deg(-los_dir, normalize(vc))
-        eps0 = state.params["eps0_deg"]
-        eps = state.params.get("eps_deg", eps0)
-        theta = self._ang_deg(normalize(vr))
-
-        self._draw_angle_arc(p, los_dir, normalize(vr), 560.0, "#0057b8", "qр", text_shift=(24.0, 20.0), linewidth=3.4, fontsize=14, min_visual_angle_deg=4.0)
-        self._draw_angle_arc(c, -los_dir, normalize(vc), 460.0, "#d00000", "qц", text_shift=(18.0, 14.0), linewidth=3.2, fontsize=14, min_visual_angle_deg=3.0)
-        if self.show_epsilon_var.get():
-            self._draw_angle_arc(p, np.array([1.0, 0.0]), los_dir, 460.0, "#ff8c00", "ε", text_shift=(18.0, 12.0), linewidth=2.0)
-
-        panel_text = (
-            f"t = {self.sampled_times[step_idx]:.2f} с\n"
-            f"d = {state.distance:.2f} м\n"
-            f"ε = {eps:.2f}°\n"
-            f"ε₀ = {eps0:.2f}°\n"
-            f"ϑр = {theta:.2f}°\n"
-            f"qр = {q_p:.2f}°\n"
-            f"qц = {q_c:.2f}°\n"
-            f"ωε = {state.params['los_rate_deg_s']:.3f}°/с\n"
-            f"h = {state.params['miss_abs']:.2f} м\n"
-            f"Δ = {state.params['delta']:.2f}°"
-        )
-        err_text = self._format_step_errors(state)
-        if err_text:
-            panel_text = panel_text + "\n" + err_text
-        self.step_info.set(panel_text)
-        self.ax.text(
-            0.02, 0.02, panel_text,
-            transform=self.ax.transAxes,
-            ha="left", va="bottom", fontsize=10,
-            bbox=dict(boxstyle="round,pad=0.35", facecolor="white", edgecolor="0.35", alpha=0.9),
-            zorder=20,
-        )
-
-    def _draw_proportional_step(self, state, step_idx, p, c):
-        los = c - p
-        los_dir = normalize(los)
-        vr = state.missile_ground_vel.copy()
-        vc = state.target_ground_vel.copy()
-
-        self.ax.plot([p[0]], [p[1]], "ko", ms=7, zorder=7)
-        self.ax.plot([c[0]], [c[1]], "o", color="red", ms=7, zorder=7)
-
-        if self.show_xg_var.get():
-            self.ax.plot([p[0] - 1400, p[0] + 2600], [p[1], p[1]], color="0.45", linestyle="--", linewidth=1.0)
-            self.ax.text(p[0] + 2650, p[1] + 20, "Xg", color="0.35", fontsize=10)
-
-        self.ax.plot([p[0], c[0]], [p[1], c[1]], color="#ff8c00", linewidth=1.5, zorder=6)
-        self.ax.text((p[0] + c[0]) * 0.5, (p[1] + c[1]) * 0.5 + 110, "ЛВ", color="#ff8c00", fontsize=11)
-
-        vr_end = p + normalize(vr) * 900.0
-        vc_end = c + normalize(vc) * 850.0
-        normal_dir = normalize(np.array([-vr[1], vr[0]], dtype=float))
-        if state.params.get("normal_acc_real", 0.0) < 0.0:
-            normal_dir = -normal_dir
-        acc_end = p + normal_dir * 700.0
-
-        self.ax.arrow(p[0], p[1], vr_end[0] - p[0], vr_end[1] - p[1], color="#1f77b4", width=2.8, head_width=42.0, length_includes_head=True, zorder=5)
-        self.ax.text(vr_end[0] + 35, vr_end[1] + 25, "Vр", color="#1f77b4", fontsize=11)
-        self.ax.arrow(c[0], c[1], vc_end[0] - c[0], vc_end[1] - c[1], color="red", width=2.6, head_width=40.0, length_includes_head=True, zorder=5)
-        self.ax.text(vc_end[0] + 35, vc_end[1] + 25, "Vц", color="red", fontsize=11)
-        self.ax.arrow(p[0], p[1], acc_end[0] - p[0], acc_end[1] - p[1], color="#2ca02c", width=2.4, head_width=38.0, length_includes_head=True, zorder=5)
-        self.ax.text(acc_end[0] + 35, acc_end[1] + 25, "a_n", color="#2ca02c", fontsize=11)
-
-        if self.show_epsilon_var.get():
-            self._draw_angle_arc(p, np.array([1.0, 0.0]), los_dir, 440.0, "#ff8c00", "ε", text_shift=(18.0, 12.0), linewidth=2.0)
-        self._draw_angle_arc(p, los_dir, normalize(vr), 560.0, "#0057b8", "qр", text_shift=(24.0, 20.0), linewidth=3.0, fontsize=13, min_visual_angle_deg=4.0)
-
-        panel_text = (
-            f"t = {self.sampled_times[step_idx]:.2f} с\n"
-            f"d = {state.distance:.2f} м\n"
-            f"N = {state.params['nav_const']:.2f}\n"
-            f"ε = {state.params['eps_deg']:.2f}°\n"
-            f"ϑр = {state.params['theta_deg']:.2f}°\n"
-            f"qр = {state.params['q_deg']:.2f}°\n"
-            f"λ_dot = {state.params['los_rate_deg_s']:.3f}°/с\n"
-            f"h = {state.params['miss_abs']:.2f} м\n"
-            f"Vсбл = {state.params['closing_speed']:.2f} м/с\n"
-            f"a_n = {state.params['normal_acc_real']:.2f} м/с²"
-        )
-        err_text = self._format_step_errors(state)
-        if err_text:
-            panel_text = panel_text + "\n" + err_text
-        self.step_info.set(panel_text)
-        self.ax.text(
-            0.02, 0.02, panel_text,
-            transform=self.ax.transAxes,
-            ha="left", va="bottom", fontsize=10,
-            bbox=dict(boxstyle="round,pad=0.35", facecolor="white", edgecolor="0.35", alpha=0.9),
-            zorder=20,
-        )
-
-    def _draw_direct_lead_step(self, state, step_idx, p, c):
-        los = c - p
-        los_dir = normalize(los)
-        vr_dir = normalize(state.missile_air_vel)
-        vt_dir = normalize(state.target_ground_vel)
-
-        self.ax.plot([p[0]], [p[1]], "ko", ms=7, zorder=7)
-        self.ax.plot([c[0]], [c[1]], "o", color="red", ms=7, zorder=7)
-
-        if self.show_xg_var.get():
-            self.ax.plot([p[0] - 1600, p[0] + 2600], [p[1], p[1]], color="0.45", linestyle="--", linewidth=1.1)
-            self.ax.text(p[0] + 2650, p[1] + 20, "OXg", color="0.35", fontsize=10)
-
-        self.ax.plot([p[0], c[0]], [p[1], c[1]], color="#ff8c00", linewidth=1.6, linestyle="-", zorder=6)
-        self.ax.text((p[0] + c[0]) * 0.5, (p[1] + c[1]) * 0.5 + 120, "ЛВ", color="#ff8c00", fontsize=11)
-
-        vr_end = p + vr_dir * 900.0
-        self.ax.arrow(p[0], p[1], vr_end[0] - p[0], vr_end[1] - p[1], color="#1f77b4", width=2.8, head_width=42.0, length_includes_head=True, zorder=5)
-        self.ax.text(vr_end[0] + 35, vr_end[1] + 25, "Vр", color="#1f77b4", fontsize=11)
-
-        vt_end = c + vt_dir * 850.0
-        self.ax.arrow(c[0], c[1], vt_end[0] - c[0], vt_end[1] - c[1], color="red", width=2.6, head_width=40.0, length_includes_head=True, zorder=5)
-        self.ax.text(vt_end[0] + 40, vt_end[1] + 35, "Vц", color="red", fontsize=11)
-
-        eps = state.params["eps_deg"]
-        theta = state.params["theta_deg"]
-        jc = state.params["jc_deg"]
-        lead = state.params.get("lead_angle_deg", 0.0)
-        delta = state.params["delta"]
-        if self.show_epsilon_var.get():
-            self._draw_angle_arc(p, np.array([1.0, 0.0]), los_dir, 380.0, "#ff8c00", "ε", text_shift=(18.0, 12.0), linewidth=2.0)
-        self._draw_angle_arc(p, los_dir, vr_dir, 560.0, "#0057b8", "ψ", text_shift=(24.0, 20.0), linewidth=3.0, fontsize=13, min_visual_angle_deg=4.0)
-
-        panel_text = (
-            f"t = {self.sampled_times[step_idx]:.2f} с\n"
-            f"d = {state.distance:.2f} м\n"
-            f"ψ = {lead:.2f}°\n"
-            f"ε = {eps:.2f}°\n"
-            f"ϑ = {theta:.2f}°\n"
-            f"jц = {jc:.2f}°\n"
-            f"ωε = {state.params['los_rate_deg_s']:.3f}°/с\n"
-            f"h = {state.params['miss_abs']:.2f} м\n"
-            f"Δ = {delta:.2f}°"
-        )
-        err_text = self._format_step_errors(state)
-        if err_text:
-            panel_text = panel_text + "\n" + err_text
-        self.step_info.set(panel_text)
-        self.ax.text(
-            0.02, 0.02, panel_text,
-            transform=self.ax.transAxes,
-            ha="left", va="bottom", fontsize=10,
-            bbox=dict(boxstyle="round,pad=0.35", facecolor="white", edgecolor="0.35", alpha=0.9),
-            zorder=20,
-        )
-
-    def _draw_pursuit_step(self, state, step_idx, p, c):
-        los = c - p
-        los_dir = normalize(los)
-        vr_air_dir = normalize(state.missile_air_vel)
-        vr_ground_dir = normalize(state.missile_ground_vel)
-        vt_dir = normalize(state.target_ground_vel)
-
-        self.ax.plot([p[0]], [p[1]], "ko", ms=7, zorder=7)
-        self.ax.plot([c[0]], [c[1]], "o", color="red", ms=7, zorder=7)
-
-        if self.show_xg_var.get():
-            self.ax.plot([p[0] - 1600, p[0] + 2600], [p[1], p[1]], color="0.45", linestyle="--", linewidth=1.1)
-            self.ax.text(p[0] + 2650, p[1] + 20, "OXg", color="0.35", fontsize=10)
-
-        self.ax.plot([p[0], c[0]], [p[1], c[1]], color="#ff8c00", linewidth=1.6, linestyle="-", zorder=6)
-        self.ax.text((p[0] + c[0]) * 0.5, (p[1] + c[1]) * 0.5 + 120, "ЛВ", color="#ff8c00", fontsize=11)
-
-        vr_end = p + vr_air_dir * 900.0
-        vg_end = p + vr_ground_dir * 950.0
-        self.ax.arrow(p[0], p[1], vr_end[0] - p[0], vr_end[1] - p[1], color="#1f77b4", width=2.8, head_width=42.0, length_includes_head=True, zorder=5)
-        self.ax.text(vr_end[0] + 35, vr_end[1] + 25, "Vр (курс)", color="#1f77b4", fontsize=11)
-        self.ax.arrow(p[0], p[1], vg_end[0] - p[0], vg_end[1] - p[1], color="#2ca02c", width=2.2, head_width=38.0, length_includes_head=True, zorder=5, alpha=0.9)
-        self.ax.text(vg_end[0] + 35, vg_end[1] - 60, "Vпут", color="#2ca02c", fontsize=11)
-
-        vt_end = c + vt_dir * 850.0
-        self.ax.arrow(c[0], c[1], vt_end[0] - c[0], vt_end[1] - c[1], color="red", width=2.6, head_width=40.0, length_includes_head=True, zorder=5)
-        self.ax.text(vt_end[0] + 40, vt_end[1] + 35, "Vц", color="red", fontsize=11)
-
-        eps = state.params["eps_deg"]
-        theta = state.params["theta_deg"]
-        gamma = state.params.get("gamma_deg", theta)
-        q = state.params["q_deg"]
-        delta = state.params["delta"]
-        if self.show_epsilon_var.get():
-            self._draw_angle_arc(p, np.array([1.0, 0.0]), los_dir, 380.0, "#ff8c00", "ε", text_shift=(18.0, 12.0), linewidth=2.0)
-        self._draw_angle_arc(p, los_dir, vr_air_dir, 560.0, "#0057b8", "ϑ−ε", text_shift=(24.0, 20.0), linewidth=2.4, fontsize=12, min_visual_angle_deg=4.0)
-
-        panel_text = (
-            f"t = {self.sampled_times[step_idx]:.2f} с\n"
-            f"d = {state.distance:.2f} м\n"
-            f"ε = {eps:.2f}°\n"
-            f"ϑ = {theta:.2f}°\n"
-            f"γ (путевой) = {gamma:.2f}°\n"
-            f"q (Vпут к ЛВ) = {q:.2f}°\n"
-            f"ωε = {state.params['los_rate_deg_s']:.3f}°/с\n"
-            f"h = {state.params['miss_abs']:.2f} м\n"
-            f"Δ = γ − ε = {delta:.2f}°"
-        )
-        err_text = self._format_step_errors(state)
-        if err_text:
-            panel_text = panel_text + "\n" + err_text
-        self.step_info.set(panel_text)
-        self.ax.text(
-            0.02, 0.02, panel_text,
-            transform=self.ax.transAxes,
-            ha="left", va="bottom", fontsize=10,
-            bbox=dict(boxstyle="round,pad=0.35", facecolor="white", edgecolor="0.35", alpha=0.9),
-            zorder=20,
-        )
-
-    def _draw_pd_step(self, state, step_idx, p, c):
-        los = c - p
-        los_dir = normalize(los)
-        vr = state.missile_ground_vel.copy()
-        vc = state.target_ground_vel.copy()
-
-        self.ax.plot([p[0]], [p[1]], "ko", ms=7, zorder=7)
-        self.ax.plot([c[0]], [c[1]], "o", color="red", ms=7, zorder=7)
-
-        if self.show_xg_var.get():
-            self.ax.plot([p[0] - 1400, p[0] + 2600], [p[1], p[1]], color="0.45", linestyle="--", linewidth=1.0)
-            self.ax.text(p[0] + 2650, p[1] + 20, "Xg", color="0.35", fontsize=10)
-
-        self.ax.plot([p[0], c[0]], [p[1], c[1]], color="#ff8c00", linewidth=1.5, zorder=6)
-        self.ax.text((p[0] + c[0]) * 0.5, (p[1] + c[1]) * 0.5 + 110, "ЛВ", color="#ff8c00", fontsize=11)
-
-        vr_end = p + normalize(vr) * 900.0
-        vc_end = c + normalize(vc) * 850.0
-        normal_dir = normalize(np.array([-vr[1], vr[0]], dtype=float))
-        if state.params.get("normal_acc_real", 0.0) < 0.0:
-            normal_dir = -normal_dir
-        acc_end = p + normal_dir * 700.0
-
-        self.ax.arrow(p[0], p[1], vr_end[0] - p[0], vr_end[1] - p[1], color="#1f77b4", width=2.8, head_width=42.0, length_includes_head=True, zorder=5)
-        self.ax.text(vr_end[0] + 35, vr_end[1] + 25, "Vр", color="#1f77b4", fontsize=11)
-        self.ax.arrow(c[0], c[1], vc_end[0] - c[0], vc_end[1] - c[1], color="red", width=2.6, head_width=40.0, length_includes_head=True, zorder=5)
-        self.ax.text(vc_end[0] + 35, vc_end[1] + 25, "Vц", color="red", fontsize=11)
-        self.ax.arrow(p[0], p[1], acc_end[0] - p[0], acc_end[1] - p[1], color="#2ca02c", width=2.4, head_width=38.0, length_includes_head=True, zorder=5)
-        self.ax.text(acc_end[0] + 35, acc_end[1] + 25, "a_n", color="#2ca02c", fontsize=11)
-
-        if self.show_epsilon_var.get():
-            self._draw_angle_arc(p, np.array([1.0, 0.0]), los_dir, 440.0, "#ff8c00", "ε", text_shift=(18.0, 12.0), linewidth=2.0)
-        self._draw_angle_arc(p, los_dir, normalize(vr), 560.0, "#0057b8", "qр", text_shift=(24.0, 20.0), linewidth=3.0, fontsize=13, min_visual_angle_deg=4.0)
-
-        lambda_dot_deg = float(np.rad2deg(state.params.get("lambda_dot_rad_s", 0.0)))
-        lambda_ddot_deg = float(np.rad2deg(state.params.get("lambda_ddot_rad_s2", 0.0)))
-        panel_text = (
-            f"t = {self.sampled_times[step_idx]:.2f} с\n"
-            f"d = {state.distance:.2f} м\n"
-            f"Nп = {state.params['nav_const_p']:.2f}, Nд = {state.params['nav_const_d']:.2f}\n"
-            f"ε = {state.params['eps_deg']:.2f}°\n"
-            f"ϑр = {state.params['theta_deg']:.2f}°\n"
-            f"qр = {state.params['q_deg']:.2f}°\n"
-            f"λ̇ = {lambda_dot_deg:.3f}°/с\n"
-            f"λ̈ = {lambda_ddot_deg:.3f}°/с²\n"
-            f"h = {state.params['miss_abs']:.2f} м\n"
-            f"Vсбл = {state.params['closing_speed']:.2f} м/с\n"
-            f"a_n = {state.params['normal_acc_real']:.2f} м/с²"
-        )
-        err_text = self._format_step_errors(state)
-        if err_text:
-            panel_text = panel_text + "\n" + err_text
-        self.step_info.set(panel_text)
-        self.ax.text(
-            0.02, 0.02, panel_text,
-            transform=self.ax.transAxes,
-            ha="left", va="bottom", fontsize=10,
-            bbox=dict(boxstyle="round,pad=0.35", facecolor="white", edgecolor="0.35", alpha=0.9),
-            zorder=20,
-        )
-
     def _draw_step(self, step_idx):
-        self._draw_base()
+        self._plot_zoom = 1.0
         if self.result is None:
+            draw_trajectory(self)
+            self.canvas.draw_idle()
             return
-
-        step_idx = max(0, min(step_idx, len(self.sampled_missile) - 1))
-        self.current_step = step_idx
-        state = self.result.states[self.sampled_state_idx[step_idx]]
-        p = self.sampled_missile[step_idx]
-        c = self.sampled_target[step_idx]
-
-        method = self.result.method
-        if method == "Прямой метод":
-            self._draw_direct_step(state, step_idx, p, c)
-        elif method == DIRECT_LEAD_METHOD:
-            self._draw_direct_lead_step(state, step_idx, p, c)
-        elif method == PURSUIT_METHOD:
-            self._draw_pursuit_step(state, step_idx, p, c)
-        elif method == "Параллельное сближение":
-            self._draw_parallel_step(state, step_idx, p, c)
-        elif method == PD_METHOD:
-            self._draw_pd_step(state, step_idx, p, c)
-        else:
-            self._draw_proportional_step(state, step_idx, p, c)
-
-        self.canvas.draw()
+        self.current_step = max(0, min(step_idx, len(self.result.states) - 1))
+        self._pan_start = None
+        self._compute_efficiency()
+        draw_trajectory(self)
+        self.canvas.draw_idle()
         self._draw_profile_plots()
 
     def next_step(self):
-        if self.result is None:
+        if self._finishing:
             return
-        self._draw_step(self.current_step + 1)
-        self._update_nav_buttons()
+        if self.result is None:
+            self.build_trajectory()
+            if self.result is None:
+                return
+        if self.current_step < len(self.result.states) - 1:
+            self.current_step += 1
+        elif not self._session.done:
+            self.result = self._session.advance()
+            self.current_step = len(self.result.states) - 1
+        self._refresh_calculated_view()
 
     def prev_step(self):
-        if self.result is None:
-            return
-        self._draw_step(self.current_step - 1)
-        self._update_nav_buttons()
+        if not self._finishing and self.result is not None and self.current_step > 0:
+            self.current_step -= 1
+            self._refresh_calculated_view()
 
+    def finish_trajectory(self):
+        if self._finishing:
+            return
+        if self.result is None:
+            self.build_trajectory()
+            if self.result is None:
+                return
+        if self._session.done:
+            self.current_step = len(self.result.states) - 1
+            self._refresh_calculated_view()
+            return
+        self._finishing = True
+        self._update_nav_buttons()
+        self._finish_after = self.after(0, self._finish_chunk)
+
+    def _finish_chunk(self):
+        self._finish_after = None
+        if not self._finishing:
+            return
+        try:
+            deadline = time.perf_counter() + .02
+            for _ in range(250):
+                self.result = self._session.advance()
+                if self._session.done or time.perf_counter() >= deadline:
+                    break
+            if self._session.done:
+                self._finishing = False
+                self.current_step = len(self.result.states) - 1
+                self._refresh_calculated_view()
+            else:
+                self.info.set(f"Расчёт до конца: {len(self.result.states)} точек…")
+                self._finish_after = self.after(1, self._finish_chunk)
+        except Exception as exc:
+            self._finishing = False
+            self._update_nav_buttons()
+            messagebox.showerror("Ошибка", str(exc))
+
+    def _cancel_finish(self):
+        if self._finish_after is not None:
+            self.after_cancel(self._finish_after)
+            self._finish_after = None
+        self._finishing = False
+
+    def _scale_figure_fonts(self, figure):
+        texts = figure.findobj(match=Text)
+        # Table cell text is not included in Figure.findobj on all versions.
+        texts.extend(cell.get_text() for ax in figure.axes for table in ax.tables
+                     for cell in table.get_celld().values())
+        for text in texts:
+            if not hasattr(text, '_base_point_size'):
+                text._base_point_size = text.get_fontsize()
+            text.set_fontsize(max(5, text._base_point_size + self._font_delta))
+
+    def _change_font_size(self, change=0, reset=False):
+        delta = 0 if reset else max(-2, min(8, self._font_delta + change))
+        if delta == self._font_delta:
+            return "break"
+        xlim, ylim = self.ax.get_xlim(), self.ax.get_ylim()
+        zoom = self._plot_zoom
+        self._font_scale.set_delta(delta)
+        self._font_delta = delta
+        self._formula_cache.clear()
+        self._populate_description(self.method_var.get())
+        self._draw_step(self.current_step)
+        self.ax.set_xlim(xlim)
+        self.ax.set_ylim(ylim)
+        self._plot_zoom = zoom
+        scale_drawing(self.ax, zoom, self._font_delta)
+        self.canvas.draw_idle()
+        return "break"
 
     def delete_selected_history(self):
         selected = self._selected_history_indices()
@@ -1883,19 +1531,20 @@ class MainWindow(tk.Frame):
         self._redraw_if_ready()
 
     def clear_all(self):
+        self._cancel_finish()
+        self._plot_zoom = 1.0
         self.result = None
+        self._session = None
+        self._run_parameters = {}
         self.sampled_missile = None
         self.sampled_target = None
         self.sampled_times = None
         self.sampled_state_idx = None
         self.current_step = 0
         self.efficiency = None
-        self.ax.clear()
-        self.ax.grid(True, alpha=0.45)
-        self.ax.set_title("Дискретное графическое построение методов наведения")
-        self.ax.set_xlabel("x, м")
-        self.ax.set_ylabel("z, м")
-        self.canvas.draw()
+        self._pan_start = None
+        draw_trajectory(self)
+        self.canvas.draw_idle()
         self._draw_profile_plots()
         self._update_nav_buttons()
         self.info.set("Очищено. Введите данные и постройте новую траекторию.")
