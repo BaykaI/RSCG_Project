@@ -1,5 +1,6 @@
 from __future__ import annotations
 from dataclasses import dataclass, field
+from functools import wraps
 import numpy as np
 from .math2d import normalize, norm, signed_angle_deg
 
@@ -28,6 +29,40 @@ class Result:
     stopped_by_divergence: bool = False
     stop_reason: str = ""
     method: str = "Прямой метод"
+
+
+class StepSimulation:
+    """Consume the existing calculation one state at a time, without lookahead."""
+
+    def __init__(self, iterator, method):
+        self._iterator = iterator
+        self.result = Result([], False, -1, 0.0, stop_reason="Расчёт продолжается", method=method)
+        self.done = False
+
+    def advance(self):
+        if self.done:
+            return self.result
+        try:
+            self.result.states.append(next(self._iterator))
+        except StopIteration as finished:
+            self.result = finished.value
+            self.done = True
+        return self.result
+
+
+def _steppable(method):
+    """Keep batch callers compatible while exposing lazy calculation to the UI."""
+    def decorate(function):
+        @wraps(function)
+        def run(*args, incremental=False, **kwargs):
+            session = StepSimulation(function(*args, **kwargs), method)
+            if incremental:
+                return session
+            while not session.done:
+                session.advance()
+            return session.result
+        return run
+    return decorate
 
 def _rotate(v: np.ndarray, angle_rad: float) -> np.ndarray:
     c = float(np.cos(angle_rad))
@@ -79,6 +114,7 @@ def _append_state(states: list[State], mp: np.ndarray, missile_air: np.ndarray, 
         )
     )
 
+@_steppable("Прямой метод")
 def simulate_direct_discrete(
     missile_pos: np.ndarray,
     missile_speed: float,
@@ -151,6 +187,10 @@ def simulate_direct_discrete(
                 stop_reason = "ОУ начал удаляться от ОС"
                 break
 
+        if _ == steps - 1:
+            break
+        yield states[-1]
+
         tp = tp + target_ground * dt
         mp = mp + missile_ground * dt
         mdir_prev = mdir.copy()
@@ -159,6 +199,7 @@ def simulate_direct_discrete(
 
     return Result(states, hit, hit_idx, hit_time, stopped_by_divergence, stop_reason, "Прямой метод")
 
+@_steppable("Параллельное сближение")
 def simulate_parallel_discrete(
     missile_pos: np.ndarray,
     missile_speed: float,
@@ -241,6 +282,10 @@ def simulate_parallel_discrete(
                 stop_reason = "ОУ начал удаляться от ОС"
                 break
 
+        if _ == steps - 1:
+            break
+        yield states[-1]
+
         tp = tp + target_ground * dt
         mp = mp + missile_ground * dt
         mdir_prev = mdir.copy()
@@ -249,6 +294,7 @@ def simulate_parallel_discrete(
 
     return Result(states, hit, hit_idx, hit_time, stopped_by_divergence, stop_reason, "Параллельное сближение")
 
+@_steppable(PROPORTIONAL_METHOD)
 def simulate_proportional_discrete(
     missile_pos: np.ndarray,
     missile_speed: float,
@@ -346,6 +392,10 @@ def simulate_proportional_discrete(
                 stop_reason = "ОУ начал удаляться от ОС"
                 break
 
+        if _ == steps - 1:
+            break
+        yield states[-1]
+
         tp = tp + target_ground * dt
         mp = mp + missile_ground * dt
         mdir_prev = mdir.copy()
@@ -354,6 +404,7 @@ def simulate_proportional_discrete(
 
     return Result(states, hit, hit_idx, hit_time, stopped_by_divergence, stop_reason, PROPORTIONAL_METHOD)
 
+@_steppable(DIRECT_LEAD_METHOD)
 def simulate_direct_lead_discrete(
     missile_pos: np.ndarray,
     missile_speed: float,
@@ -437,6 +488,10 @@ def simulate_direct_lead_discrete(
                 stop_reason = "ОУ начал удаляться от ОС"
                 break
 
+        if _ == steps - 1:
+            break
+        yield states[-1]
+
         tp = tp + target_ground * dt
         mp = mp + missile_ground * dt
         mdir_prev = mdir.copy()
@@ -465,6 +520,7 @@ def _solve_pursuit_course(los_dir: np.ndarray, wind: np.ndarray, missile_speed: 
     return normalize(air_vel)
 
 
+@_steppable(PURSUIT_METHOD)
 def simulate_pursuit_discrete(
     missile_pos: np.ndarray,
     missile_speed: float,
@@ -546,6 +602,10 @@ def simulate_pursuit_discrete(
                 stop_reason = "ОУ начал удаляться от ОС"
                 break
 
+        if _ == steps - 1:
+            break
+        yield states[-1]
+
         tp = tp + target_ground * dt
         mp = mp + missile_ground * dt
         mdir_prev = mdir.copy()
@@ -555,6 +615,7 @@ def simulate_pursuit_discrete(
     return Result(states, hit, hit_idx, hit_time, stopped_by_divergence, stop_reason, PURSUIT_METHOD)
 
 
+@_steppable(PD_METHOD)
 def simulate_pd_discrete(
     missile_pos: np.ndarray,
     missile_speed: float,
@@ -663,6 +724,10 @@ def simulate_pd_discrete(
                 stopped_by_divergence = True
                 stop_reason = "ОУ начал удаляться от ОС"
                 break
+
+        if _ == steps - 1:
+            break
+        yield states[-1]
 
         tp = tp + target_ground * dt
         mp = mp + missile_ground * dt
