@@ -15,6 +15,7 @@ from matplotlib.ticker import NullFormatter
 from .fonts import configure_fonts, FontScale, configure_plot_ticks, GostLogFormatter
 from .trajectory_plot import draw_trajectory, scale_drawing
 from .table_help import TableHelp
+from .time_step_help import TIME_STEP_INFO
 
 from core.math2d import vec, norm, from_deg
 from core.simulator import (
@@ -268,6 +269,7 @@ class MainWindow(tk.Frame):
         self._plot_zoom = 1.0
         self._pan_start = None
         self.history = []
+        self._saved_history_entry = None
         self._sections = {}
         self._sidebar_visible = True
         self._formula_cache: dict = {}
@@ -381,36 +383,7 @@ class MainWindow(tk.Frame):
         desc_container.grid(row=row, column=0, columnspan=2, sticky="ew", pady=(2, 6))
         self._bind_help(desc_header, "Описание выбранного метода с формулами (по материалам семинара 3). ЛКМ по заголовку — свернуть/развернуть.")
 
-        desc_frame = tk.Frame(desc_body, relief="solid", borderwidth=1, bg="#bda842")
-        desc_frame.grid(row=0, column=0, sticky="ew")
-        desc_frame.columnconfigure(0, weight=1)
-        desc_frame.rowconfigure(0, weight=1)
-
-        self.method_description_text = tk.Text(
-            desc_frame,
-            width=48,
-            height=18,
-            wrap="word",
-            relief="flat",
-            padx=8,
-            pady=8,
-            font=(self.font_family, 9),
-            bg="#fffbf2",
-            fg="#222",
-            cursor="arrow",
-            spacing1=2,
-            spacing3=2,
-        )
-        self.method_description_text.grid(row=0, column=0, sticky="nsew", padx=1, pady=1)
-        desc_scroll = ttk.Scrollbar(desc_frame, orient="vertical", command=self.method_description_text.yview)
-        desc_scroll.grid(row=0, column=1, sticky="ns", padx=(0, 1), pady=1)
-        self.method_description_text.configure(yscrollcommand=desc_scroll.set)
-        self.method_description_text.tag_configure("title", font=(self.font_family, 10, "bold"), foreground="#1a4a8a", spacing3=4)
-        self.method_description_text.tag_configure("subhead", font=(self.font_family, 9, "bold"), foreground="#444", spacing1=4, spacing3=2)
-        self.method_description_text.tag_configure("caption", foreground="#555", font=(self.font_family, 8, "italic"), lmargin1=12, lmargin2=12)
-        self.method_description_text.tag_configure("body", foreground="#222", lmargin1=0, lmargin2=0)
-        self.method_description_text.tag_configure("bullet", foreground="#222", lmargin1=12, lmargin2=24)
-        self.method_description_text.configure(state="disabled")
+        self.method_description_text = self._create_description_text(desc_body)
         self._bind_help(self.method_description_text, "Описание выбранного метода: определение, формулы, достоинства и недостатки (по семинару 3).")
         row += 1
 
@@ -465,6 +438,13 @@ class MainWindow(tk.Frame):
         self._bind_help(params_header, "Численные параметры моделирования (ветер, dt, t_max, R_контакта) и коэффициенты выбранного метода. ЛКМ по заголовку — свернуть/развернуть.")
         row += 1
 
+        time_container, time_body, time_header = self._make_collapsible(left, "Выбор шага времени Δt")
+        time_container.grid(row=row, column=0, columnspan=2, sticky="ew", pady=(2, 6))
+        self._bind_help(time_header, "Как выбрать шаг времени: относительная скорость, ускорение, формулы и проверка точности. ЛКМ — свернуть/развернуть.")
+        self.time_step_description_text = self._create_description_text(time_body)
+        self._populate_info(self.time_step_description_text, TIME_STEP_INFO)
+        row += 1
+
         entry("windx", "ветер x, м/с", "0",
               "Компонента вектора ветра W по X, м/с. Прибавляется к воздушной скорости: V_пут = V_возд + W. Именно ветер делает поведение метода погони отличным от прямого метода.",
               parent=params_body)
@@ -472,7 +452,7 @@ class MainWindow(tk.Frame):
               "Компонента вектора ветра W по Y, м/с.",
               parent=params_body)
         entry("dt", "dt моделирования, с", "1",
-              "Шаг дискретного моделирования, с. Уменьшение dt повышает точность интегрирования кинематики и плотность точек траектории, но увеличивает время счёта.",
+              "Шаг дискретного моделирования, с. Уменьшение dt повышает плотность точек и обычно точность расчёта, но увеличивает время счёта. Формулы и рекомендации — в разделе «Выбор шага времени Δt» под параметрами расчёта.",
               parent=params_body)
         entry("tmax", "t_max, с", "120",
               "Максимальное модельное время симуляции, с. Симуляция останавливается по достижении t_max, условного контакта или начала расхождения.",
@@ -596,7 +576,7 @@ class MainWindow(tk.Frame):
         self.save_history_var = tk.BooleanVar(value=False)
         save_history_cb = ttk.Checkbutton(trajectory_body, text="Сохранять предыдущую траекторию", variable=self.save_history_var)
         save_history_cb.grid(row=row, column=0, columnspan=2, sticky="w")
-        self._bind_help(save_history_cb, "При включении после каждого «Построить» текущая траектория добавляется в список сохранённых для сравнения с новыми расчётами.")
+        self._bind_help(save_history_cb, "Перед новым построением или очисткой сохранять все рассчитанные точки текущей траектории. Просмотр назад не обрезает сохранённый расчёт. История хранится до закрытия программы.")
         row += 1
 
         self.show_history_var = tk.BooleanVar(value=False)
@@ -623,6 +603,9 @@ class MainWindow(tk.Frame):
         btn_del_all.grid(row=0, column=1, sticky="ew", padx=(2, 0))
         self._bind_help(btn_del_sel, "Удалить выбранные в списке сохранённые траектории.")
         self._bind_help(btn_del_all, "Удалить все сохранённые траектории.")
+        self.btn_save_history = ttk.Button(history_btns, text="Сохранить текущую", command=self.save_current_history)
+        self.btn_save_history.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        self._bind_help(self.btn_save_history, "Сохранить все уже рассчитанные точки и включить показ истории. Повторное сохранение обновляет эту запись. История хранится до закрытия программы.")
         row += 1
 
         history_color_label = ttk.Label(trajectory_body, text="Цвет сохраненной")
@@ -956,6 +939,39 @@ class MainWindow(tk.Frame):
         if hasattr(self, "method_description_text"):
             self._populate_description(method)
 
+    def _create_description_text(self, parent):
+        desc_frame = tk.Frame(parent, relief="solid", borderwidth=1, bg="#bda842")
+        desc_frame.grid(row=0, column=0, sticky="ew")
+        desc_frame.columnconfigure(0, weight=1)
+        desc_frame.rowconfigure(0, weight=1)
+
+        description_text = tk.Text(
+            desc_frame,
+            width=48,
+            height=18,
+            wrap="word",
+            relief="flat",
+            padx=8,
+            pady=8,
+            font=(self.font_family, 9),
+            bg="#fffbf2",
+            fg="#222",
+            cursor="arrow",
+            spacing1=2,
+            spacing3=2,
+        )
+        description_text.grid(row=0, column=0, sticky="nsew", padx=1, pady=1)
+        desc_scroll = ttk.Scrollbar(desc_frame, orient="vertical", command=description_text.yview)
+        desc_scroll.grid(row=0, column=1, sticky="ns", padx=(0, 1), pady=1)
+        description_text.configure(yscrollcommand=desc_scroll.set)
+        description_text.tag_configure("title", font=(self.font_family, 10, "bold"), foreground="#1a4a8a", spacing3=4)
+        description_text.tag_configure("subhead", font=(self.font_family, 9, "bold"), foreground="#444", spacing1=4, spacing3=2)
+        description_text.tag_configure("caption", foreground="#555", font=(self.font_family, 8, "italic"), lmargin1=12, lmargin2=12)
+        description_text.tag_configure("body", foreground="#222", lmargin1=0, lmargin2=0)
+        description_text.tag_configure("bullet", foreground="#222", lmargin1=12, lmargin2=24)
+        description_text.configure(state="disabled")
+        return description_text
+
     def _render_formula(self, latex: str, fontsize: int = 12,
                         color: str = "#222", bg: str = "#fffbf2") -> tk.PhotoImage:
         fontsize += self._font_delta
@@ -976,8 +992,9 @@ class MainWindow(tk.Frame):
         return photo
 
     def _populate_description(self, method: str) -> None:
-        info = METHOD_INFO.get(method)
-        txt = self.method_description_text
+        self._populate_info(self.method_description_text, METHOD_INFO.get(method), method)
+
+    def _populate_info(self, txt, info, fallback_title="") -> None:
         txt.configure(state="normal")
         txt.delete("1.0", "end")
 
@@ -987,7 +1004,7 @@ class MainWindow(tk.Frame):
             return
 
         section = info.get("section", "")
-        title = info.get("title", method)
+        title = info.get("title", fallback_title)
         header = f"{section}. {title}" if section else title
         txt.insert("end", f"{header}\n", "title")
 
@@ -1098,11 +1115,10 @@ class MainWindow(tk.Frame):
         )
 
     def _redraw_if_ready(self):
-        if self.result is not None:
-            self._draw_step(self.current_step)
+        self._draw_step(self.current_step)
 
     def _on_plot_scroll(self, event):
-        if self.result is None or event.inaxes != self.ax or event.xdata is None or event.ydata is None:
+        if (self.result is None and not self._visible_history()) or event.inaxes != self.ax or event.xdata is None or event.ydata is None:
             return
         new_zoom = float(np.clip(self._plot_zoom * (1.2 if event.button == "up" else 1 / 1.2), .2, 8.))
         scale = self._plot_zoom / new_zoom
@@ -1147,19 +1163,21 @@ class MainWindow(tk.Frame):
         self.canvas.draw_idle()
 
     def _update_nav_buttons(self):
+        self.btn_save_history.configure(state=("normal" if self.result is not None and not self._finishing else "disabled"))
         self.btn_prev.configure(state=("normal" if not self._finishing and self.result is not None and self.current_step > 0 else "disabled"))
         can_advance = not self._finishing and (self.result is None or self.current_step < len(self.result.states) - 1
                                               or not self._session.done)
         self.btn_next.configure(state=("normal" if can_advance else "disabled"))
         self.btn_finish.configure(state=("normal" if can_advance else "disabled"))
 
-    def _refresh_history_listbox(self):
+    def _refresh_history_listbox(self, selected_indices=None):
         if not hasattr(self, "history_listbox"):
             return
-        selected_indices = set(self.history_listbox.curselection())
+        if selected_indices is None:
+            selected_indices = set(self.history_listbox.curselection())
         self.history_listbox.delete(0, tk.END)
         for i, h in enumerate(self.history, start=1):
-            self.history_listbox.insert(tk.END, f"{i}. {h['method']}")
+            self.history_listbox.insert(tk.END, f"H{i}. {h['method']} — {h['missile'].shape[0]} точек")
         if self.history:
             if selected_indices:
                 for idx in sorted(selected_indices):
@@ -1173,19 +1191,54 @@ class MainWindow(tk.Frame):
             return []
         return list(map(int, self.history_listbox.curselection()))
 
-    def _store_current_history(self):
-        if not self.save_history_var.get():
-            return
-        if self.result is None or self.sampled_missile is None:
-            return
-        self.history.append({
+    def _store_current_history(self, force=False):
+        if not force and not self.save_history_var.get():
+            return False
+        if self.result is None or not self.result.states:
+            return False
+        # Save the calculated run, even when the user is viewing an earlier step.
+        missile, target, times, _ = make_step_arrays(self.result)
+        snapshot = {
             "method": self._result_display_name(),
-            "missile": self.sampled_missile[:self.current_step + 1].copy(),
-            "target": self.sampled_target[:self.current_step + 1].copy(),
+            "missile": missile.copy(),
+            "target": target.copy(),
+            "times": times.copy(),
             "color": COLOR_MAP[self.history_color_var.get()],
             "style": STYLE_MAP[self.history_style_var.get()],
-        })
-        self._refresh_history_listbox()
+        }
+        selected = set(self._selected_history_indices())
+        index = next((i for i, entry in enumerate(self.history)
+                      if entry is self._saved_history_entry), None)
+        if index is None:
+            used_colors = {entry["color"] for entry in self.history}
+            if snapshot["color"] in used_colors:
+                palette = ("#0072b2", "#009e73", "#cc79a7", "#e69f00", "#56b4e9", "#6a3d9a")
+                snapshot["color"] = next((color for color in palette if color not in used_colors),
+                                         palette[len(self.history) % len(palette)])
+            self.history.append(snapshot)
+            self._saved_history_entry = snapshot
+            index = len(self.history) - 1
+        else:
+            snapshot["color"] = self._saved_history_entry["color"]
+            self._saved_history_entry.update(snapshot)
+        # Keep existing selections and make the newly saved run visible too.
+        selected.add(index)
+        self._refresh_history_listbox(selected)
+        return True
+
+    def save_current_history(self):
+        if self._finishing:
+            return
+        if self._store_current_history(force=True):
+            self.show_history_var.set(True)
+            self._redraw_if_ready()
+
+    def _visible_history(self):
+        if not self.show_history_var.get():
+            return []
+        selected = set(self._selected_history_indices())
+        return [(i, entry) for i, entry in enumerate(self.history)
+                if not selected or i in selected]
 
     def build_trajectory(self):
         try:
@@ -1228,6 +1281,7 @@ class MainWindow(tk.Frame):
             self._cancel_finish()
             self._store_current_history()
             self._session = session
+            self._saved_history_entry = None
             self._run_parameters = parameters
             self.result = session.result
             self.current_step = 0
@@ -1244,21 +1298,21 @@ class MainWindow(tk.Frame):
         self.info.set(f"{self.result.method}. Шаг {self.current_step}, t = {self.sampled_times[self.current_step]:.2f} с. {status}")
 
     def _set_view_limits(self, extra_points=()):
-        if self.sampled_missile is None or self.sampled_target is None:
-            return
-        end = self.current_step + 1
-        if self.autoscale_var.get():
-            groups = [self.sampled_missile[max(0, end - 3):end], self.sampled_target[end - 1:end]]
-        else:
-            groups = [self.sampled_missile[:end], self.sampled_target[:end], np.zeros((1, 2))]
+        groups = []
+        has_current = self.sampled_missile is not None and self.sampled_target is not None
+        if has_current:
+            end = self.current_step + 1
+            if self.autoscale_var.get():
+                groups = [self.sampled_missile[max(0, end - 3):end], self.sampled_target[end - 1:end]]
+            else:
+                groups = [self.sampled_missile[:end], self.sampled_target[:end], np.zeros((1, 2))]
         if len(extra_points):
             groups.append(np.array(extra_points))
-        if self.show_history_var.get() and not self.autoscale_var.get():
-            selected = set(self._selected_history_indices())
-            for i, h in enumerate(self.history):
-                if selected and i not in selected:
-                    continue
-                groups += [h["missile"], h["target"]]
+        if not has_current or not self.autoscale_var.get():
+            for _, entry in self._visible_history():
+                groups += [entry["missile"], entry["target"]]
+        if not groups:
+            return
         allp = np.vstack(groups)
         lower, upper = np.min(allp, axis=0), np.max(allp, axis=0)
         span = max(float(np.max(upper - lower)), 1.0)
@@ -1267,15 +1321,23 @@ class MainWindow(tk.Frame):
         self.ax.set_ylim(lower[1] - padding, upper[1] + padding)
 
     def _draw_history(self):
-        if not self.show_history_var.get():
-            return
-        selected = set(self._selected_history_indices())
-        for i, h in enumerate(self.history, start=1):
-            if selected and (i - 1) not in selected:
-                continue
-            self.ax.plot(h["missile"][:, 0], h["missile"][:, 1], color=h["color"], linestyle=h["style"], linewidth=1.2, alpha=0.9)
-            self.ax.plot(h["target"][:, 0], h["target"][:, 1], color=h["color"], linestyle=h["style"], linewidth=1.0, alpha=0.7)
-            self.ax.text(h["missile"][0, 0], h["missile"][0, 1], f"H{i}", color=h["color"], fontsize=8)
+        for index, entry in self._visible_history():
+            number = index + 1
+            label = f"H{number}: {entry['method']}"
+            self.ax.plot(entry["missile"][:, 0], entry["missile"][:, 1],
+                         color=entry["color"], linestyle=entry["style"], linewidth=1.5,
+                         zorder=4, marker="." if len(entry["missile"]) == 1 else None,
+                         label=f"ОУ — {label}")
+            self.ax.plot(entry["target"][:, 0], entry["target"][:, 1],
+                         color="#d11919", linestyle="--", linewidth=2., zorder=5,
+                         marker="." if len(entry["target"]) == 1 else None,
+                         label=f"Цель — H{number}")
+            endpoint = entry["missile"][-1]
+            self.ax.annotate(label, xy=endpoint, xytext=(12, 18 + 18 * (index % 4)),
+                             textcoords="offset points", color=entry["color"], fontsize=8,
+                             bbox=dict(facecolor="white", edgecolor=entry["color"], alpha=.9, pad=2),
+                             arrowprops=dict(arrowstyle="-", color=entry["color"], lw=.6),
+                             zorder=12)
 
     def _reset_profile_axes(self):
         self.profile_ax_acc.clear()
@@ -1507,6 +1569,7 @@ class MainWindow(tk.Frame):
         self._font_delta = delta
         self._formula_cache.clear()
         self._populate_description(self.method_var.get())
+        self._populate_info(self.time_step_description_text, TIME_STEP_INFO)
         self._draw_step(self.current_step)
         self.ax.set_xlim(xlim)
         self.ax.set_ylim(ylim)
@@ -1522,16 +1585,20 @@ class MainWindow(tk.Frame):
         for idx in sorted(selected, reverse=True):
             if 0 <= idx < len(self.history):
                 del self.history[idx]
-        self._refresh_history_listbox()
+        # All selected entries were removed; show the surviving runs together.
+        self._refresh_history_listbox([])
         self._redraw_if_ready()
 
     def clear_history(self):
         self.history.clear()
+        self._saved_history_entry = None
         self._refresh_history_listbox()
         self._redraw_if_ready()
 
     def clear_all(self):
         self._cancel_finish()
+        self._store_current_history()
+        self._saved_history_entry = None
         self._plot_zoom = 1.0
         self.result = None
         self._session = None

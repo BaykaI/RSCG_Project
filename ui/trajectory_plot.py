@@ -4,7 +4,7 @@ import numpy as np
 from matplotlib.collections import LineCollection
 from matplotlib.text import Annotation
 from matplotlib.lines import Line2D
-from matplotlib.patches import FancyArrowPatch
+from matplotlib.patches import FancyArrowPatch, Polygon
 from matplotlib.path import Path
 from matplotlib.transforms import Affine2D, IdentityTransform
 from matplotlib import patheffects
@@ -270,6 +270,22 @@ def _angle(ax, point, first, second, radius, label):
     return text
 
 
+def _hit_zone(ax, center, radius):
+    """Draw inward teeth so the outer contour retains the selected radius."""
+    angles = np.linspace(0., 2. * np.pi, 128, endpoint=False)
+    radii = np.full(128, radius, dtype=float)
+    radii[1::2] *= .96
+    points = center + radii[:, None] * np.column_stack((np.cos(angles), np.sin(angles)))
+    zone = Polygon(points, closed=True, fill=False, edgecolor="#d11919",
+                   linewidth=.3, zorder=6, label="Зона попадания")
+    zone._zoom_max_width = .3
+    zone.set_gid("hit-zone")
+    ax.add_patch(zone)
+    _label(ax, center + np.array([radius, 0.]),
+           f"Зона попадания: R = {radius:g} м", offset=(8, 8))
+    return zone
+
+
 def draw_trajectory(window):
     window.table_help.hide(redraw=False)
     ax, table_ax = window.ax, window.table_ax
@@ -293,8 +309,12 @@ def draw_trajectory(window):
     ax.set_aspect("equal", adjustable="box")
     window._draw_history()
     if window.result is None:
-        ax.text(.5, .5, "Нажмите «Начать», затем «Вперёд»", transform=ax.transAxes,
-                ha="center", va="center", fontsize=14)
+        window._set_view_limits()
+        if window._visible_history():
+            ax.legend(loc="best", fontsize=8)
+        else:
+            ax.text(.5, .5, "Нажмите «Начать», затем «Вперёд»", transform=ax.transAxes,
+                    ha="center", va="center", fontsize=14)
         window._scale_figure_fonts(window.fig)
         return
 
@@ -323,8 +343,11 @@ def draw_trajectory(window):
             velocity_rays.append((tip, normalize(velocity), f'Продолжение скорости {name}'))
 
     ax.plot(mp[:, 0], mp[:, 1], color="#143ccb", lw=.9, zorder=4,
-            label="Траектория ОУ")
-    ax.plot(tp[:, 0], tp[:, 1], color="black", lw=.9, zorder=2)
+            label=f"ОУ — текущая: {window.result.method}")
+    target_path, = ax.plot(tp[:, 0], tp[:, 1], color="#d11919", linestyle="--",
+                           lw=2., zorder=5, label="Цель — текущая траектория")
+    target_path.set_path_effects([patheffects.Stroke(linewidth=3.2, foreground="white"),
+                                 patheffects.Normal()])
     if len(mp) > 1:
         previous_los = LineCollection(np.stack((mp[:-1], tp[:-1]), axis=1),
                                       colors="0.7", linewidths=.5, alpha=.55,
@@ -357,7 +380,13 @@ def draw_trajectory(window):
             previous_target = tp[i]
 
     # The last requested step determines every visible artist and the limits.
+    finished = window._session.done and end == len(window.result.states)
+    radius = window._run_parameters["hit"]
+    if finished and radius > 0:
+        _hit_zone(ax, c, radius)
+        velocity_ends.extend((c - radius, c + radius))
     window._set_view_limits(extra_points=velocity_ends)
+    ax.legend(loc="best", fontsize=8)
     if window.show_velocity_lines_var.get():
         for tip, direction, name in velocity_rays:
             _velocity_extension(ax, tip, direction, name)
